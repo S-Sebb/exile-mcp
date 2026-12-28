@@ -66,6 +66,7 @@ export interface ParsedPoe2Item {
   catalystType?: string;
   sockets: number;
   corrupted: boolean;
+  twiceCorrupted?: boolean;
   sanctified?: boolean;
   fractured: boolean;
   fracturedMods?: string[];
@@ -77,7 +78,7 @@ export interface ParsedPoe2Item {
   explicits: string[];
   craftedMods?: string[];
   desecrated: string[];
-  defences?: { armour?: number; evasion?: number; energyShield?: number };
+  defences?: { armour?: number; evasion?: number; energyShield?: number; ward?: number };
   affixHints?: Record<string, { side: AffixSide; tier?: number }>;
   affixGroupIds?: Record<string, number>;
   waystoneMeta?: WaystoneMeta;
@@ -237,6 +238,8 @@ export interface MidCraftResult {
   collateral_risk: string;
   next_step_hit_prob: number;
   expected_remaining_exalted: number;
+  raw_per_hit_ev_ex?: number;
+  cost_metric_note?: string;
   bailout_exalted: number | null;
   whittling_target?: { line: string; ilvl: number; side: AffixSide; is_keeper: boolean } | null;
   strategic_notes?: string[];
