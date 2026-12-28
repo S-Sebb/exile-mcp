@@ -661,8 +661,10 @@
       color: #e9e2d3;
     }
     @media (max-width: 640px) {
-      .article-shell { padding-top: 5.75rem; }
+      .article-shell { width: min(100% - 1.5rem, 56rem); padding-top: 5.25rem; }
       .bar-row { grid-template-columns: 6.2rem 1fr 3.6rem; font-size: 0.68rem; }
+      .calc-panel { padding: 1rem; }
+      .data-table-wrap { -webkit-overflow-scrolling: touch; }
     }
   </style>
 </head>
@@ -717,7 +719,7 @@
             </a>
             <a href="/bench/" role="menuitem">
               <strong>1.0.1 Benchmarks &amp; H2H</strong>
-              <span>113/113 Universal · 65/65 Player · 20/20 H2H</span>
+              <span>112/113 Universal · 65/65 Player · 20/20 H2H</span>
             </a>
           </div>
         </div>
@@ -1222,13 +1224,13 @@
       const fmt = (n) => Math.round(n).toLocaleString('en-US');
       const clamp = (v, min, max) => Math.min(max, Math.max(min, Number.isFinite(v) ? v : min));
 
-      function update(armyRaw, mapRaw) {
+      function update(armyRaw, mapRaw, syncArmyInput = false, syncMapInput = false) {
         const army = clamp(Number(armyRaw), 500, 100000);
         const map = clamp(Number(mapRaw), 300, 10000);
 
-        armyNum.value = String(army);
+        if (syncArmyInput) armyNum.value = String(army);
         armySlider.value = String(army);
-        mapNum.value = String(map);
+        if (syncMapInput) mapNum.value = String(map);
         mapSlider.value = String(map);
 
         const normalEnemy = Math.round(army * 0.5);
@@ -1269,15 +1271,19 @@
         mapPresets.forEach((b) => b.classList.toggle('active', Number(b.dataset.map) === map));
       }
 
-      armySlider.addEventListener('input', () => update(armySlider.value, mapNum.value));
-      armyNum.addEventListener('input', () => update(armyNum.value, mapNum.value));
-      mapSlider.addEventListener('input', () => update(armyNum.value, mapSlider.value));
-      mapNum.addEventListener('input', () => update(armyNum.value, mapNum.value));
+      armySlider.addEventListener('input', () => update(armySlider.value, mapNum.value, true, false));
+      armyNum.addEventListener('input', () => update(armyNum.value, mapNum.value, false, false));
+      armyNum.addEventListener('blur', () => update(armyNum.value, mapNum.value, true, false));
+      armyNum.addEventListener('change', () => update(armyNum.value, mapNum.value, true, false));
+      mapSlider.addEventListener('input', () => update(armyNum.value, mapSlider.value, false, true));
+      mapNum.addEventListener('input', () => update(armyNum.value, mapNum.value, false, false));
+      mapNum.addEventListener('blur', () => update(armyNum.value, mapNum.value, false, true));
+      mapNum.addEventListener('change', () => update(armyNum.value, mapNum.value, false, true));
 
-      armyPresets.forEach((b) => b.addEventListener('click', () => update(b.dataset.army, mapNum.value)));
-      mapPresets.forEach((b) => b.addEventListener('click', () => update(armyNum.value, b.dataset.map)));
+      armyPresets.forEach((b) => b.addEventListener('click', () => update(b.dataset.army, mapNum.value, true, false)));
+      mapPresets.forEach((b) => b.addEventListener('click', () => update(armyNum.value, b.dataset.map, false, true)));
 
-      update(12000, 6200);
+      update(12000, 6200, true, true);
     })();
   </script>
 </body>

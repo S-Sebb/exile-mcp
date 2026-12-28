@@ -65,7 +65,19 @@ describe("exile-mcp MCP server (v0.2.0)", () => {
     expect(await handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 99 } })).toBeNull();
     expect(await handle({ jsonrpc: "2.0", method: "ping" })).toBeNull();
     const templates = await handle({ jsonrpc: "2.0", id: 9, method: "resources/templates/list" });
-    expect(templates).toEqual({ jsonrpc: "2.0", id: 9, result: { resourceTemplates: [] } });
+    expect(templates).toMatchObject({
+      jsonrpc: "2.0",
+      id: 9,
+      result: {
+        ttlMs: 300_000,
+        cacheScope: "global",
+        resourceTemplates: [
+          { uriTemplate: "exile-mcp://mod-pool/{base}", mimeType: "application/json" },
+          { uriTemplate: "exile-mcp://entity/{kind}/{query}", mimeType: "application/json" },
+          { uriTemplate: "exile-mcp://mechanic/{topic}", mimeType: "application/json" },
+        ],
+      },
+    });
   });
 
   it("lists all 68 MCP tools", async () => {
@@ -1490,61 +1502,48 @@ Implicits: 0
       });
 
       expect(tool.annotations, `${tool.name} missing annotations`).toBeDefined();
-      for (const hint of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const) {
-        expect(typeof tool.annotations?.[hint], `${tool.name}.annotations.${hint} must be boolean`).toBe("boolean");
+      for (const [k, v] of Object.entries(tool.annotations ?? {})) {
+        expect(typeof v, `${tool.name}.annotations.${k} must be boolean`).toBe("boolean");
       }
+      // MCP-spec-safe defaults must be omitted
+      expect(tool.annotations?.readOnlyHint, `${tool.name} must omit readOnlyHint:false`).not.toBe(false);
+      expect(tool.annotations?.destructiveHint, `${tool.name} must omit destructiveHint:true`).not.toBe(true);
+      if (tool.annotations?.readOnlyHint === true) {
+        expect(tool.annotations?.destructiveHint, `${tool.name} must omit destructiveHint when readOnlyHint:true`).toBeUndefined();
+      }
+      expect(tool.annotations?.idempotentHint, `${tool.name} must omit idempotentHint:false`).not.toBe(false);
+      expect(tool.annotations?.openWorldHint, `${tool.name} must omit openWorldHint:true`).not.toBe(true);
 
       assertSchemaDescriptions(tool.name, tool.inputSchema, "inputSchema");
     }
 
-    expect(checkedProps).toBeGreaterThanOrEqual(630);
+    expect(checkedProps).toBeGreaterThanOrEqual(350);
 
-    // Spot-check annotation accuracy across offline, live, mutating, and destructive categories
+    // Spot-check MCP-spec-safe compacted annotation accuracy across offline, live, mutating, and destructive categories
     const byName = new Map(tools.map((t) => [t.name, t]));
     expect(byName.get("poe2_craft_plan")?.annotations).toEqual({
       readOnlyHint: true,
-      destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
     });
     expect(byName.get("poe2_trade_search")?.annotations).toEqual({
       readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: true,
     });
     expect(byName.get("poe2_meta_live")?.annotations).toEqual({
       readOnlyHint: true,
-      destructiveHint: false,
       idempotentHint: true,
-      openWorldHint: true,
     });
     expect(byName.get("poe2_memory")?.annotations).toEqual({
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
       openWorldHint: false,
     });
-    expect(byName.get("poe2_creators_manage")?.annotations).toEqual({
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: true,
-    });
+    expect(byName.get("poe2_creators_manage")?.annotations).toEqual({});
     expect(byName.get("poe2_report_outcome")?.annotations).toEqual({
-      readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: true,
     });
     expect(byName.get("poe2_submit_feedback")?.annotations).toEqual({
-      readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: true,
     });
     expect(byName.get("poe2_import_build_file")?.annotations).toEqual({
-      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
@@ -2133,10 +2132,8 @@ describe("poe2_whatif export_code & save_as MCP security and telemetry invariant
 
     const whatIfTool = EXILE_MCP_TOOLS.find((t) => t.name === "poe2_whatif");
     expect(whatIfTool?.annotations).toEqual({
-      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
-      openWorldHint: true,
     });
 
     const localHandle = createExileMcpMcpHandler({ allowLocalFiles: true });
@@ -2675,9 +2672,11 @@ describe("poe2_whatif export_code & save_as MCP security and telemetry invariant
     const tool = EXILE_MCP_TOOLS.find((t) => t.name === "poe2_trade_upgrade_search");
     expect(tool).toBeDefined();
     const props = tool!.inputSchema.properties as Record<string, { description?: string }>;
+    expect(props.filters?.description?.trim().length).toBeGreaterThan(0);
+    expect(checkPoe2Copy(props.filters!.description!)).toEqual({ ok: true, issues: [] });
+    // Legacy flat keys are grouped under filters in the schema and remain accepted without unknown-arg warnings.
     for (const key of ["dual_pass", "max_req_level", "exclude_bases", "exclude_mods", "zero_dead_mods"]) {
-      expect(props[key]?.description?.trim().length, `${key} missing description`).toBeGreaterThan(0);
-      expect(checkPoe2Copy(props[key]!.description!)).toEqual({ ok: true, issues: [] });
+      expect(props).not.toHaveProperty(key);
     }
 
     const handle = createExileMcpMcpHandler({ allowLocalFiles: false });
@@ -2835,5 +2834,504 @@ describe("poe2_whatif export_code & save_as MCP security and telemetry invariant
     });
     const timingsAfter = (statusAfter?.result?.structuredContent as { recent_tool_timings: unknown[] }).recent_tool_timings;
     expect(timingsAfter.length).toBeLessThanOrEqual(20);
+  });
+});
+
+describe("schema token budgets, grouped-arg backward compat, and compact-by-default mode", () => {
+  it("keeps core tools/list <= 2,000 est. tokens and full tools/list <= 12,000 est. tokens", async () => {
+    const coreHandle = createExileMcpMcpHandler({ profile: "core" });
+    const fullHandle = createExileMcpMcpHandler({ profile: "full" });
+
+    const coreRes = await coreHandle({ jsonrpc: "2.0", id: "tok-core", method: "tools/list" });
+    const fullRes = await fullHandle({ jsonrpc: "2.0", id: "tok-full", method: "tools/list" });
+
+    const coreTools = (coreRes?.result as { tools: unknown[] }).tools;
+    const fullTools = (fullRes?.result as { tools: unknown[] }).tools;
+
+    expect(coreTools).toHaveLength(10);
+    expect(fullTools).toHaveLength(68);
+
+    const coreTok = Math.ceil(JSON.stringify(coreTools).length / 4);
+    const fullTok = Math.ceil(JSON.stringify(fullTools).length / 4);
+    expect(coreTok).toBeLessThanOrEqual(2000);
+    expect(fullTok).toBeLessThanOrEqual(12000);
+  });
+
+  it("supports legacy flat args and grouped args on poe2_trade_url, poe2_memory, and poe2_regex without unknown-arg warnings", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "exile-mcp-compat-"));
+    const memoryPath = join(dir, "memory.json");
+    const prevMemPath = process.env.EXILE_MCP_MEMORY_PATH;
+    process.env.EXILE_MCP_MEMORY_PATH = memoryPath;
+    try {
+      const handle = createExileMcpMcpHandler({ profile: "core" });
+
+      // poe2_regex via poe2_module call with legacy flat args (avoid_hazards) vs options
+      const regexLegacy = await handle({
+        jsonrpc: "2.0",
+        id: "rx-legacy",
+        method: "tools/call",
+        params: {
+          name: "poe2_module",
+          arguments: { action: "call", tool: "poe2_regex", args: { domain: "waystone", avoid_hazards: true, archetypes: ["es_ci"], max_chars: 50 } },
+        },
+      });
+      const rxLegacySc = (regexLegacy?.result as { structuredContent: { regex?: string; warnings?: string[] } }).structuredContent;
+      expect(rxLegacySc.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringMatching(/Unknown argument/i)]));
+
+      const regexGrouped = await handle({
+        jsonrpc: "2.0",
+        id: "rx-grouped",
+        method: "tools/call",
+        params: {
+          name: "poe2_regex",
+          arguments: { domain: "waystone", archetypes: ["es_ci"], max_chars: 50, options: { avoid_hazards: true } },
+        },
+      });
+      expect((regexGrouped?.result as { structuredContent: { regex?: string } }).structuredContent.regex).toBe(rxLegacySc.regex);
+
+      // poe2_memory via poe2_module call with legacy flat args vs payload
+      const memLegacy = await handle({
+        jsonrpc: "2.0",
+        id: "mem-legacy",
+        method: "tools/call",
+        params: {
+          name: "poe2_module",
+          arguments: { action: "call", tool: "poe2_memory", args: { action: "remember", text: "Legacy note", category: "goal" } },
+        },
+      });
+      const memLegacySc = (memLegacy?.result as { structuredContent: { warnings?: string[]; note?: { text?: string } } }).structuredContent;
+      expect(memLegacySc.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringMatching(/Unknown argument/i)]));
+
+      const memGrouped = await handle({
+        jsonrpc: "2.0",
+        id: "mem-grouped",
+        method: "tools/call",
+        params: {
+          name: "poe2_memory",
+          arguments: { action: "remember", payload: { text: "Grouped note", category: "farm" } },
+        },
+      });
+      expect((memGrouped?.result as { isError?: boolean }).isError).toBeUndefined();
+
+      // poe2_trade_url with legacy flat args via poe2_module emits no unknown-arg warning & matches filters:{}
+      const tradeLegacy = await handle({
+        jsonrpc: "2.0",
+        id: "tr-legacy",
+        method: "tools/call",
+        params: {
+          name: "poe2_module",
+          arguments: { action: "call", tool: "poe2_trade_url", args: { base_type: "Breach Ring", min_ilvl: 82, min_es: 50, uncorrupted: true } },
+        },
+      });
+      const tradeLegacySc = (tradeLegacy?.result as { structuredContent: { filters?: unknown; warnings?: string[] } }).structuredContent;
+      expect(tradeLegacySc.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringMatching(/Unknown argument/i)]));
+
+      const tradeGrouped = await handle({
+        jsonrpc: "2.0",
+        id: "tr-grouped",
+        method: "tools/call",
+        params: {
+          name: "poe2_trade_url",
+          arguments: { base_type: "Breach Ring", min_ilvl: 82, filters: { min_es: 50, uncorrupted: true } },
+        },
+      });
+      expect((tradeGrouped?.result as { structuredContent: { filters?: unknown } }).structuredContent.filters).toEqual(tradeLegacySc.filters);
+
+      // Legacy flat args also pass unknown-arg check on poe2_trade_search
+      const tradeSearchSchemaCheck = await handle({
+        jsonrpc: "2.0",
+        id: "ts-desc",
+        method: "tools/call",
+        params: { name: "poe2_module", arguments: { action: "describe", tool: "poe2_trade_search" } },
+      });
+      const tsDef = (tradeSearchSchemaCheck?.result as { structuredContent: { definition: { inputSchema: { properties: Record<string, unknown> } } } }).structuredContent.definition;
+      expect(tsDef.inputSchema.properties).toHaveProperty("filters");
+      expect(tsDef.inputSchema.properties).toHaveProperty("map_filters");
+    } finally {
+      if (prevMemPath === undefined) delete process.env.EXILE_MCP_MEMORY_PATH;
+      else process.env.EXILE_MCP_MEMORY_PATH = prevMemPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("compacts responses by default and returns full payloads when verbose: true", async () => {
+    const handle = createExileMcpMcpHandler({ profile: "full" });
+
+    // poe2_craft_plan
+    const planCompactRes = await handle({
+      jsonrpc: "2.0",
+      id: "plan-compact",
+      method: "tools/call",
+      params: { name: "poe2_craft_plan", arguments: { base: "Rings", ilvl: 82, targets: ["maximum Life", "Fire Resistance"], buy_exalted: 500, sims: 50 } },
+    });
+    const planVerboseRes = await handle({
+      jsonrpc: "2.0",
+      id: "plan-verbose",
+      method: "tools/call",
+      params: { name: "poe2_craft_plan", arguments: { base: "Rings", ilvl: 82, targets: ["maximum Life", "Fire Resistance"], buy_exalted: 500, sims: 50, verbose: true } },
+    });
+    const planCompact = (planCompactRes?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    const planVerbose = (planVerboseRes?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    expect(planCompact).not.toHaveProperty("alternatives");
+    expect(planCompact).not.toHaveProperty("opening_comparison");
+    expect(planVerbose).toHaveProperty("alternatives");
+    expect(JSON.stringify(planCompact).length).toBeLessThan(JSON.stringify(planVerbose).length);
+
+    // poe2_craft_sweetspot
+    const sweetCompact = ((await handle({
+      jsonrpc: "2.0",
+      id: "sw-c",
+      method: "tools/call",
+      params: { name: "poe2_craft_sweetspot", arguments: { base: "Rings", targets: ["maximum Life"] } },
+    }))?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    const sweetVerbose = ((await handle({
+      jsonrpc: "2.0",
+      id: "sw-v",
+      method: "tools/call",
+      params: { name: "poe2_craft_sweetspot", arguments: { base: "Rings", targets: ["maximum Life"], verbose: true } },
+    }))?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    expect(sweetCompact).not.toHaveProperty("curve");
+    expect(Array.isArray(sweetCompact.curve_points)).toBe(true);
+    expect(typeof sweetCompact.curve_omitted).toBe("number");
+    expect(Array.isArray(sweetVerbose.curve)).toBe(true);
+
+    // poe2_explain_mechanic
+    const expCompact = ((await handle({
+      jsonrpc: "2.0",
+      id: "ex-c",
+      method: "tools/call",
+      params: { name: "poe2_explain_mechanic", arguments: { topic: "chaos inoculation" } },
+    }))?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    expect(Array.isArray(expCompact.matches)).toBe(true);
+    expect((expCompact.matches as Array<Record<string, unknown>>)[0]).not.toHaveProperty("rules");
+    expect((expCompact.matched as Record<string, unknown>)).not.toHaveProperty("keywords");
+    expect(Array.isArray((expCompact.matched as { rules: unknown[] }).rules)).toBe(true);
+
+    // poe2_farming_strategy keeps exact strategy array length while compacting entries
+    const farmCompact = ((await handle({
+      jsonrpc: "2.0",
+      id: "fm-c",
+      method: "tools/call",
+      params: { name: "poe2_farming_strategy", arguments: {} },
+    }))?.result as { structuredContent: { strategies: Array<Record<string, unknown>> } }).structuredContent;
+    const farmVerbose = ((await handle({
+      jsonrpc: "2.0",
+      id: "fm-v",
+      method: "tools/call",
+      params: { name: "poe2_farming_strategy", arguments: { verbose: true } },
+    }))?.result as { structuredContent: { strategies: Array<Record<string, unknown>> } }).structuredContent;
+    expect(farmCompact.strategies).toHaveLength(farmVerbose.strategies.length);
+    expect(JSON.stringify(farmCompact).length).toBeLessThan(JSON.stringify(farmVerbose).length);
+
+    // Non-elicitation client omits elicitation_hint unless verbose: true
+    const noElicitCompact = ((await handle({
+      jsonrpc: "2.0",
+      id: "el-c",
+      method: "tools/call",
+      params: { name: "poe2_craft_plan", arguments: { base: "Rings", ilvl: 82, targets: ["maximum Life"], sims: 50 } },
+    }))?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    expect(noElicitCompact).not.toHaveProperty("elicitation_hint");
+
+    const noElicitVerbose = ((await handle({
+      jsonrpc: "2.0",
+      id: "el-v",
+      method: "tools/call",
+      params: { name: "poe2_craft_plan", arguments: { base: "Rings", ilvl: 82, targets: ["maximum Life"], sims: 50, verbose: true } },
+    }))?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    expect(noElicitVerbose).toHaveProperty("elicitation_hint");
+  });
+
+  it("enforces EXILE_MCP_MAX_BYTES cleanly in finish() after provenance stamping", async () => {
+    const prev = process.env.EXILE_MCP_MAX_BYTES;
+    process.env.EXILE_MCP_MAX_BYTES = "1200";
+    try {
+      const handle = createExileMcpMcpHandler({ profile: "full" });
+      const res = await handle({
+        jsonrpc: "2.0",
+        id: "max-bytes-finish",
+        method: "tools/call",
+        params: { name: "poe2_farming_strategy", arguments: {} },
+      });
+      const text = (res?.result as { content: Array<{ text: string }> }).content[0]!.text;
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(1200);
+      const parsed = JSON.parse(text) as { truncated?: boolean; max_bytes?: number };
+      expect(parsed.truncated).toBe(true);
+      expect(parsed.max_bytes).toBe(1200);
+    } finally {
+      if (prev === undefined) delete process.env.EXILE_MCP_MAX_BYTES;
+      else process.env.EXILE_MCP_MAX_BYTES = prev;
+    }
+  });
+
+  it("supports server/discover with concise instructions, completions, and io.modelcontextprotocol/ui capability", async () => {
+    const handle = createExileMcpMcpHandler();
+    const discover = await handle({ jsonrpc: "2.0", id: "disc-1", method: "server/discover" });
+    const result = discover?.result as {
+      supportedVersions: string[];
+      protocolVersion: string;
+      serverInfo: { name: string; version: string };
+      capabilities: {
+        tools: Record<string, unknown>;
+        resources: Record<string, unknown>;
+        prompts: Record<string, unknown>;
+        completions: Record<string, unknown>;
+        extensions: Record<string, unknown>;
+      };
+      instructions: string;
+    };
+    expect(result.protocolVersion).toBe("2026-07-28");
+    expect(result.supportedVersions).toEqual(expect.arrayContaining(["2026-07-28", "2025-11-25", "2024-11-05"]));
+    expect(result.serverInfo).toEqual({ name: "exile-mcp", version: EXILE_MCP_VERSION });
+    expect(result.capabilities.completions).toEqual({});
+    expect(result.capabilities.extensions["io.modelcontextprotocol/ui"]).toEqual({
+      mimeTypes: ["text/html;profile=mcp-app"],
+    });
+    expect(result.instructions.length).toBeLessThanOrEqual(550);
+    expect(result.instructions).toContain("exile-mcp://rules/anti-hallucination");
+    expect(result.instructions).toContain("exile-mcp://tools/guide");
+    expect(result.instructions).toContain("update_available");
+    expect(result.instructions).toContain("poe2_memory({ action: 'get' })");
+    expect(result.instructions).toContain("say it is unverified");
+    expect(checkPoe2Copy(result.instructions)).toEqual({ ok: true, issues: [] });
+
+    const init = await handle({ jsonrpc: "2.0", id: "init-ui", method: "initialize" });
+    const initCaps = (init?.result as { capabilities: { completions: unknown; extensions: Record<string, unknown> } }).capabilities;
+    expect(initCaps.completions).toEqual({});
+    expect(initCaps.extensions["io.modelcontextprotocol/ui"]).toEqual({
+      mimeTypes: ["text/html;profile=mcp-app"],
+    });
+  });
+
+  it("rejects unsupported _meta protocolVersion with -32022 and honors stateless _meta clientCapabilities per request", async () => {
+    const handle = createExileMcpMcpHandler();
+    const badProto = await handle({
+      jsonrpc: "2.0",
+      id: "bad-proto",
+      method: "tools/list",
+      params: {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "1999-01-01",
+        },
+      },
+    });
+    expect(badProto?.error?.code).toBe(-32022);
+    expect((badProto?.error?.data as { supportedVersions: string[] }).supportedVersions).toContain("2026-07-28");
+
+    // Stateless request with _meta clientCapabilities (no prior initialize) honors both elicitation and UI
+    const statelessWithCaps = await handle({
+      jsonrpc: "2.0",
+      id: "stateless-caps",
+      method: "tools/call",
+      params: {
+        name: "poe2_craft_plan",
+        arguments: { base: "Rings", ilvl: 82, targets: ["maximum Life"], sims: 100 },
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            elicitation: { form: {} },
+            extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } },
+          },
+        },
+      },
+    });
+    const res1 = statelessWithCaps?.result as {
+      content: Array<{ text: string }>;
+      structuredContent: { elicitation_hint?: { supported: boolean; request?: { method: string } } };
+    };
+    expect(res1.structuredContent.elicitation_hint?.supported).toBe(true);
+    expect(res1.structuredContent.elicitation_hint?.request?.method).toBe("elicitation/create");
+    expect(JSON.parse(res1.content[0]!.text)).toHaveProperty("ui_card");
+
+    // Subsequent request without _meta does NOT inherit stateless per-request capabilities
+    const followUp = await handle({
+      jsonrpc: "2.0",
+      id: "stateless-clean",
+      method: "tools/call",
+      params: {
+        name: "poe2_craft_plan",
+        arguments: { base: "Rings", ilvl: 82, targets: ["maximum Life"], sims: 100 },
+      },
+    });
+    const res2 = followUp?.result as {
+      content: Array<{ text: string }>;
+      structuredContent: { elicitation_hint?: unknown };
+    };
+    expect(res2.structuredContent.elicitation_hint).toBeUndefined();
+    expect(JSON.parse(res2.content[0]!.text)).not.toHaveProperty("ui_card");
+  });
+
+  it("returns string error text in tasks/result when an async task fails", async () => {
+    const handle = createExileMcpMcpHandler();
+    const created = await handle({
+      jsonrpc: "2.0",
+      id: "task-start",
+      method: "tools/call",
+      params: {
+        name: "nonexistent_async_tool",
+        arguments: {},
+        task: { ttl: 5000 },
+      },
+    });
+    const taskId = (created?.result as { task: { taskId: string } }).task.taskId;
+    const taskRes = await handle({
+      jsonrpc: "2.0",
+      id: "task-res",
+      method: "tasks/result",
+      params: { taskId, wait: true },
+    });
+    const out = taskRes?.result as { isError: boolean; content: Array<{ type: string; text: unknown }> };
+    expect(out.isError).toBe(true);
+    expect(typeof out.content[0]?.text).toBe("string");
+    expect(String(out.content[0]?.text)).toContain("Unknown tool: nonexistent_async_tool");
+  });
+
+  it("adds ttlMs and cacheScope hints to list responses", async () => {
+    const handle = createExileMcpMcpHandler();
+    for (const method of ["tools/list", "resources/list", "resources/templates/list", "prompts/list"]) {
+      const res = await handle({ jsonrpc: "2.0", id: `cache-${method}`, method });
+      expect(res?.result).toMatchObject({ ttlMs: 300_000, cacheScope: "global" });
+    }
+  });
+
+  it("routes all 3 parameterized resource templates in resources/read", async () => {
+    const handle = createExileMcpMcpHandler();
+
+    const poolRes = await handle({
+      jsonrpc: "2.0",
+      id: "tpl-pool",
+      method: "resources/read",
+      params: { uri: "exile-mcp://mod-pool/Breach%20Ring" },
+    });
+    const poolText = (poolRes?.result as { contents: Array<{ uri: string; mimeType: string; text: string }> }).contents[0]!;
+    expect(poolText.mimeType).toBe("application/json");
+    const poolJson = JSON.parse(poolText.text) as { resolved_class: string; mods: unknown[] };
+    expect(poolJson.resolved_class).toBeTruthy();
+    expect(Array.isArray(poolJson.mods)).toBe(true);
+
+    const entityRes = await handle({
+      jsonrpc: "2.0",
+      id: "tpl-entity",
+      method: "resources/read",
+      params: { uri: "exile-mcp://entity/gem/Spark" },
+    });
+    const entityJson = JSON.parse(
+      (entityRes?.result as { contents: Array<{ text: string }> }).contents[0]!.text,
+    ) as { results: Array<{ kind: string; name: string }> };
+    expect(entityJson.results.some((r) => r.kind === "gem" && r.name.toLowerCase().includes("spark"))).toBe(true);
+
+    const mechRes = await handle({
+      jsonrpc: "2.0",
+      id: "tpl-mech",
+      method: "resources/read",
+      params: { uri: "exile-mcp://mechanic/block-glancing-deflection" },
+    });
+    const mechJson = JSON.parse(
+      (mechRes?.result as { contents: Array<{ text: string }> }).contents[0]!.text,
+    ) as { mechanic: { id: string } };
+    expect(mechJson.mechanic.id).toBe("block-glancing-deflection");
+
+    const badEntity = await handle({
+      jsonrpc: "2.0",
+      id: "tpl-bad",
+      method: "resources/read",
+      params: { uri: "exile-mcp://entity/not_a_real_kind/Spark" },
+    });
+    expect(badEntity?.error?.code).toBe(-32602);
+
+    const badPool = await handle({
+      jsonrpc: "2.0",
+      id: "tpl-bad-pool",
+      method: "resources/read",
+      params: { uri: "exile-mcp://mod-pool/%E0%A4%A" },
+    });
+    expect(badPool?.error?.code).toBe(-32602);
+  });
+
+  it("handles completion/complete for prompt and resource template arguments with 20-item cap", async () => {
+    const handle = createExileMcpMcpHandler();
+
+    const stageRes = await handle({
+      jsonrpc: "2.0",
+      id: "cmp-stage",
+      method: "completion/complete",
+      params: {
+        ref: { type: "ref/prompt", name: "league-start-plan" },
+        argument: { name: "stage", value: "E" },
+      },
+    });
+    expect((stageRes?.result as { completion: { values: string[]; total: number; hasMore: boolean } }).completion).toEqual({
+      values: ["early_maps", "endgame"],
+      total: 2,
+      hasMore: false,
+    });
+
+    const baseRes = await handle({
+      jsonrpc: "2.0",
+      id: "cmp-base",
+      method: "completion/complete",
+      params: {
+        ref: { type: "ref/prompt", name: "plan-craft" },
+        argument: { name: "base", value: "" },
+      },
+    });
+    const baseCmp = (baseRes?.result as { completion: { values: string[]; total: number; hasMore: boolean } }).completion;
+    expect(baseCmp.values.length).toBeLessThanOrEqual(20);
+    expect(baseCmp.total).toBeGreaterThan(20);
+    expect(baseCmp.hasMore).toBe(true);
+
+    const kindRes = await handle({
+      jsonrpc: "2.0",
+      id: "cmp-kind",
+      method: "completion/complete",
+      params: {
+        ref: { type: "ref/resource", uri: "exile-mcp://entity/{kind}/{query}" },
+        argument: { name: "kind", value: "a" },
+      },
+    });
+    expect((kindRes?.result as { completion: { values: string[] } }).completion.values).toEqual([
+      "ascendancy",
+      "area",
+      "anoint",
+    ]);
+
+    const topicRes = await handle({
+      jsonrpc: "2.0",
+      id: "cmp-topic",
+      method: "completion/complete",
+      params: {
+        ref: { type: "ref/resource", uri: "exile-mcp://mechanic/{topic}" },
+        argument: { name: "topic", value: "block" },
+      },
+    });
+    expect((topicRes?.result as { completion: { values: string[] } }).completion.values.length).toBeGreaterThan(0);
+    expect(
+      (topicRes?.result as { completion: { values: string[] } }).completion.values.some((v) =>
+        v.toLowerCase().startsWith("block"),
+      ),
+    ).toBe(true);
+  });
+
+  it("emits Mcp-Method and Mcp-Name HTTP routing headers on /mcp requests", async () => {
+    const server = createExileMcpHttpServer({ profile: "full" });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "hdr-1",
+          method: "tools/call",
+          params: { name: "exile-mcp_status", arguments: {} },
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("mcp-method")).toBe("tools/call");
+      expect(res.headers.get("mcp-name")).toBe("exile-mcp_status");
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
   });
 });

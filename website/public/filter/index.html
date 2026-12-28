@@ -36,17 +36,21 @@
     }
     .drop-zone.is-drag { background: rgba(214,173,96,0.16); border-color: var(--brass-bright); color: var(--brass-bright); }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.1rem; align-items: start; }
-    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } .grid-2 > * { min-width: 0; } }
+    @media (max-width: 640px) { .tool-page { padding-block: 5.5rem 3.25rem; } .panel { padding: 1rem; } }
     textarea.filter-box {
       width: 100%; min-height: 290px; resize: vertical; padding: 0.85rem;
       border-radius: var(--radius-sm); border: 1px solid var(--gold-line);
       background: #06070c; color: var(--parchment); font-family: var(--font-mono); font-size: 0.79rem; line-height: 1.48;
     }
     .controls-row { display: flex; flex-wrap: wrap; gap: 0.65rem; align-items: flex-end; margin-bottom: 0.9rem; }
+    .controls-row > div { min-width: 0; max-width: 100%; }
+    .field { min-width: 0; max-width: 100%; }
     .field label { display: block; font-family: var(--font-mono); font-size: 0.68rem; color: var(--stone); margin-bottom: 0.25rem; }
     .field select {
       padding: 0.48rem 0.7rem; border-radius: var(--radius-sm); border: 1px solid var(--hairline-strong);
       background: #06070c; color: var(--parchment); font-family: var(--font-mono); font-size: 0.82rem;
+      max-width: 100%; width: 100%;
     }
     .primary-btn {
       padding: 0.56rem 1.15rem; border-radius: 999px; border: 1px solid var(--brass);
@@ -123,7 +127,7 @@
             </a>
             <a href="/bench/" role="menuitem">
               <strong>1.0.1 Benchmarks &amp; H2H</strong>
-              <span>113/113 Universal · 65/65 Player · 20/20 H2H</span>
+              <span>112/113 Universal · 65/65 Player · 20/20 H2H</span>
             </a>
           </div>
         </div>
@@ -338,45 +342,57 @@ Show
           let line = orig;
           const reasons = [];
 
+          const isComment = /^\s*#/.test(line);
+
           // 1) Legacy "Expert " / "Advanced " base prefixes
-          if (/\b(?:Expert|Advanced)\s+[A-Z]/.test(line)) {
+          if (!isComment && /\b(?:Expert|Advanced)\s+[A-Z]/.test(line)) {
             line = line.replace(/\b(?:Expert|Advanced)\s+([A-Z])/g, '$1');
             reasons.push('Stripped legacy EA base prefix');
             issues++;
           }
 
           // 2) Distilled -> Liquid emotions
-          for (const [oldName, newName] of EMOTION_MAP) {
-            if (line.includes(oldName)) {
-              line = line.split(oldName).join(newName);
-              reasons.push(`${oldName} → ${newName}`);
+          if (!isComment) {
+            for (const [oldName, newName] of EMOTION_MAP) {
+              if (line.includes(oldName)) {
+                line = line.split(oldName).join(newName);
+                reasons.push(`${oldName} → ${newName}`);
+                issues++;
+              }
+            }
+            // Generic fallback if another Distilled emotion appears
+            if (/\bDistilled\s+([A-Z][a-z]+)/.test(line)) {
+              line = line.replace(/\bDistilled\s+([A-Z][a-z]+)/g, 'Liquid $1');
+              reasons.push('Renamed Distilled → Liquid');
               issues++;
             }
           }
-          // Generic fallback if another Distilled emotion appears
-          if (/\bDistilled\s+([A-Z][a-z]+)/.test(line)) {
-            line = line.replace(/\bDistilled\s+([A-Z][a-z]+)/g, 'Liquid $1');
-            reasons.push('Renamed Distilled → Liquid');
-            issues++;
-          }
 
           // 3) Remove PoE 1 / EA removed items from quoted lists
-          for (const rem of REMOVED_ITEMS) {
-            const quoted = `"${rem}"`;
-            if (line.includes(quoted)) {
-              line = line.split(quoted).join('').replace(/\s{2,}/g, ' ').trimEnd();
-              reasons.push(`Removed legacy item: ${rem}`);
-              issues++; removedCount++;
+          if (!isComment) {
+            for (const rem of REMOVED_ITEMS) {
+              const quoted = `"${rem}"`;
+              if (line.includes(quoted)) {
+                const indent = (line.match(/^\s*/) || [''])[0];
+                const body = line.slice(indent.length).split(quoted).join('').replace(/\s{2,}/g, ' ').trim();
+                line = body ? indent + body : indent;
+                reasons.push(`Removed legacy item: ${rem}`);
+                issues++; removedCount++;
+              }
             }
           }
 
           // 4) Remove PoE 1 classes
-          for (const cls of REMOVED_CLASSES) {
-            const quoted = `"${cls}"`;
-            if (line.includes(quoted)) {
-              line = line.split(quoted).join('').replace(/\s{2,}/g, ' ').trimEnd();
-              reasons.push(`Removed PoE 1 class: ${cls}`);
-              issues++; removedCount++;
+          if (!isComment) {
+            for (const cls of REMOVED_CLASSES) {
+              const quoted = `"${cls}"`;
+              if (line.includes(quoted)) {
+                const indent = (line.match(/^\s*/) || [''])[0];
+                const body = line.slice(indent.length).split(quoted).join('').replace(/\s{2,}/g, ' ').trim();
+                line = body ? indent + body : indent;
+                reasons.push(`Removed PoE 1 class: ${cls}`);
+                issues++; removedCount++;
+              }
             }
           }
 
