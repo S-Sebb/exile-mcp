@@ -1,11 +1,18 @@
 import { loadEntitiesPack10, type EntitiesPack10 } from "../data/entities.js";
+import { ESSENCE_CATALOG_1_0, type EssenceMechanism } from "../data/essences-1.0.js";
 import { POE2_MECHANICS_1_0 } from "../data/mechanics-1.0.js";
 import type { MechanicEntry } from "../types.js";
 import { POE2_GUARDRAIL_MECHANICS_1_0 } from "./guardrails.js";
 import { getLegacyTierZeroSupport, getLiveSupportTier } from "./supportTiers.js";
 
 /** Entity categories produced from the generated data pack (hand-written entries use other categories). */
-export const GENERATED_CATEGORIES = ["unique", "base", "gem", "key-item", "boss-area", "monster"] as const;
+export const GENERATED_CATEGORIES = ["unique", "base", "gem", "key-item", "essence", "boss-area", "monster"] as const;
+
+const ESSENCE_MECHANISM_LABEL: Record<EssenceMechanism, string> = {
+  magic_to_rare: "upgrades a Magic item to Rare with a guaranteed modifier",
+  rare_replace: "removes a random modifier from a Rare item and adds a guaranteed modifier",
+  rare_replace_fractured: "removes a random modifier from a Rare item and adds a guaranteed fractured modifier",
+};
 
 const normName = (s: string): string =>
   s.toLowerCase().replace(/[’']/g, "").replace(/[^a-z0-9]+/g, " ").trim();
@@ -252,7 +259,34 @@ export function buildGeneratedEntries(
     });
   }
 
-  entries.push(...uniqueEntries, ...baseEntries, ...gemEntries, ...keyEntries, ...areaEntries, ...monsterEntries);
+  const essenceEntries: MechanicEntry[] = [];
+  for (const es of ESSENCE_CATALOG_1_0) {
+    if (handFor(es.name)) continue;
+    const id = uid("essence", es.name);
+    const mechLabel = ESSENCE_MECHANISM_LABEL[es.mechanism];
+    const sideLabel = (s: "prefix" | "suffix" | "both") => (s === "both" ? "prefix or suffix" : s);
+    const rules: string[] = [
+      `Mechanism: ${mechLabel}.`,
+      `Tier: ${es.tier} (${es.family} essence).`,
+      ...es.rules.map(
+        (r) =>
+          `Eligible classes (${sideLabel(r.side)}, ilvl ${r.modLevel}+): ${r.allowedClasses.join(", ")} -> ${r.modText}.`,
+      ),
+    ];
+    essenceEntries.push({
+      id,
+      topic: es.name,
+      category: "essence",
+      patch: "1.0.0",
+      summary: `${es.name} is a ${es.tier} ${es.family} essence that ${mechLabel}.`,
+      rules,
+      poe1Traps: [],
+      keywords: [es.name.toLowerCase(), es.family.toLowerCase(), "essence", "currency"],
+      sources: prov(["PoE2 1.0 Essence catalog (src/data/essences-1.0.ts)"]),
+    });
+  }
+
+  entries.push(...uniqueEntries, ...baseEntries, ...gemEntries, ...keyEntries, ...essenceEntries, ...areaEntries, ...monsterEntries);
   return entries;
 }
 

@@ -56,6 +56,17 @@ describe("search over generated data", () => {
     expect(key.related.map((r) => r.id).length).toBeGreaterThanOrEqual(0);
   });
 
+  it("finds essences by exact name with mechanism, item-class eligibility, and guaranteed mods", () => {
+    const sr = searchKnowledge("Lesser Essence of Electricity");
+    expect(sr.results[0]?.id).toBe("essence-lesser-essence-of-electricity");
+    const ex = explainMechanic("Lesser Essence of Electricity");
+    expect(ex.matched?.id).toBe("essence-lesser-essence-of-electricity");
+    expect(ex.matched?.summary).toMatch(/magic item to rare/i);
+    const rulesText = ex.matched?.rules.join("\n") ?? "";
+    expect(rulesText).toMatch(/Bows/);
+    expect(rulesText).toMatch(/Lightning Damage/i);
+  });
+
   it("keeps hand-written entries first for mechanics and pinnacle bosses", () => {
     expect(explainMechanic("Phya").matched?.id).toBe("matriarch-patriarch-halls-phya-phyx");
     expect(explainMechanic("Origin Core").matched?.id).toBe("arbiter-of-divinity-origin-tower");
