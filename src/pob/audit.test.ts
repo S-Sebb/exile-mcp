@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkPoe2Copy } from "../knowledge/glossary.js";
 import {
@@ -6,6 +9,7 @@ import {
   auditPobBuildWithEngine,
   clearAuditEngineCache,
   comparePobBuilds,
+  comparePobBuildsWithEngine,
   GIANTS_BLOOD_NODE_ID,
   hasGiantsBloodKeystone,
   isGiantsBloodOneHandableBase,
@@ -214,12 +218,19 @@ describe("poe2_pob_audit 1.0 campaign checklist & enemyIsBoss calibration warnin
     expect(audit.campaign_checklist.ele_res_granted).toBe(20); // Missing +10% Fire from Blackjaw
     expect(audit.campaign_checklist.passive_points_expected_at_level).toBe(113); // (90-1) + 24
     expect(audit.campaign_checklist.passive_points_missing).toBe(111);
-    expect(audit.campaign_checklist.configured_choices.some((c) => /Seven Pillars/i.test(c.quest))).toBe(true);
+    // PoE2 1.0 removed Early Access Interludes (including Qimah Seven Pillars): never emit them in configured_choices or missing_or_disabled.
+    expect(audit.campaign_checklist.configured_choices.some((c) => /Seven Pillars/i.test(c.quest))).toBe(false);
     expect(
       audit.campaign_checklist.missing_or_disabled.some(
         (m) => m.status === "disabled" && /King In The Mists/i.test(m.quest),
       ),
     ).toBe(true);
+    // PoE2 1.0 removed Early Access Interludes in favor of Acts 5-6: never emit Interlude labels in missing_or_disabled.
+    expect(
+      audit.campaign_checklist.missing_or_disabled.some(
+        (m) => /interlude/i.test(m.act) || /interlude/i.test(m.quest),
+      ),
+    ).toBe(false);
 
     expect(audit.config_warnings?.some((w) => /enemyIsBoss/i.test(w))).toBe(true);
     expect(audit.config_warnings?.some((w) => /70\/100 Spirit/i.test(w))).toBe(true);
@@ -1108,5 +1119,79 @@ Implicits: 0
     expect(audit.gear_summary.notable_interactions.some((n) => /set1="true" set2="true".*verify weapon-set bindings? in-game \(PoB2 XML imports can be stale\)/i.test(n))).toBe(true);
     expect(audit.bottlenecks.some((b) => /Negative unreserved Spirit \(-12 Spirit over-reserved\).*verify in-game \(PoB2 XML imports can be stale\)/i.test(b.issue))).toBe(true);
     expect(audit.bottlenecks.some((b) => /0% quality.*Sand of the Dunes/i.test(b.issue))).toBe(false);
+  });
+
+  it('flags stale <Skill removed="true"> ghost groups without counting them toward skill-slot capacity', () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="92" mainSocketGroup="1"/>
+      <Skills>
+        <Skill enabled="true">
+          <Gem nameSpec="Engage" level="20" quality="20" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" removed="true" source="Item:12:Old Spear" slot="Weapon 1">
+          <Gem nameSpec="Spear Stab" level="1" quality="0" enabled="true"/>
+        </Skill>
+        <Skill enabled="false" removed="true" label="Ghost Group">
+          <Gem nameSpec="Old Skill" level="20" quality="0" enabled="true"/>
+        </Skill>
+      </Skills>
+      <PlayerStat stat="CombinedDPS" value="500000"/>
+      <PlayerStat stat="TotalEHP" value="30000"/>
+      <PlayerStat stat="Life" value="3000"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+      <PlayerStat stat="ChaosResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const parsed = parsePobBuild(xml);
+    expect(parsed.skillGroups).toHaveLength(1);
+    expect(parsed.removedSkillGroups).toHaveLength(2);
+
+    const audit = auditPobBuild(parsed);
+    expect(audit.skill_slot_summary?.used).toBe(1);
+    expect(
+      audit.config_warnings?.some((w) =>
+        /2 stale removed="true" skill group\(s\) — delete in PoB2 to avoid false skill-slot overflow/i.test(w),
+      ),
+    ).toBe(true);
+    expect(
+      audit.gear_summary.notable_interactions.some((n) =>
+        /2 stale removed="true" skill group\(s\).*Spear Stab.*Ghost Group/i.test(n),
+      ),
+    ).toBe(true);
+  });
+
+  it("resolves local .xml file paths in comparePobBuildsWithEngine", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "exile-mcp-compare-"));
+    try {
+      const pathA = join(dir, "build-a.xml");
+      const pathB = join(dir, "build-b.xml");
+      writeFileSync(
+        pathA,
+        `<PathOfBuilding2><Build className="Duelist" ascendClassName="Master at Arms" level="90"/>
+          <PlayerStat stat="CombinedDPS" value="300000"/><PlayerStat stat="TotalEHP" value="25000"/>
+          <PlayerStat stat="Life" value="3000"/><PlayerStat stat="FireResist" value="75"/>
+          <PlayerStat stat="ColdResist" value="75"/><PlayerStat stat="LightningResist" value="75"/>
+          <PlayerStat stat="ChaosResist" value="75"/></PathOfBuilding2>`,
+        "utf8",
+      );
+      writeFileSync(
+        pathB,
+        `<PathOfBuilding2><Build className="Duelist" ascendClassName="Master at Arms" level="92"/>
+          <PlayerStat stat="CombinedDPS" value="450000"/><PlayerStat stat="TotalEHP" value="30000"/>
+          <PlayerStat stat="Life" value="3500"/><PlayerStat stat="FireResist" value="75"/>
+          <PlayerStat stat="ColdResist" value="75"/><PlayerStat stat="LightningResist" value="75"/>
+          <PlayerStat stat="ChaosResist" value="75"/></PathOfBuilding2>`,
+        "utf8",
+      );
+
+      const cmp = await comparePobBuildsWithEngine(pathA, pathB);
+      expect(cmp.build_a.dps).toBe(300000);
+      expect(cmp.build_b.dps).toBe(450000);
+      expect(cmp.deltas.life_diff).toBe(500);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

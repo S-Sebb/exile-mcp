@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { importBuild } from "../character/import.js";
 import { loadBasesPack10, loadQuestsPack10 } from "../data/gamedata.js";
 import { lruGet, lruSet } from "../net/httpLimits.js";
 import { EngineError, NoEngineError, pobSetupCommand, resolveEngine, runOp } from "./engine.js";
@@ -27,6 +28,15 @@ import {
   type SlotConstraintLedger,
 } from "./buildIntelligence.js";
 import { isAutoScaledGrantedSkill, POE2_REMOVED_SUPPORTS_1_0 } from "./supports.js";
+import {
+  auditRadiusJewelPlacements,
+  formatCoverageDelta,
+  formatJewelSocketLabel,
+  getJewelSocketLandmarkMap,
+  type RadiusJewelAuditHint,
+} from "./jewelRadius.js";
+import { isSocketBoundRune } from "./runes.js";
+import { computeBuildItemRarity, type BuildItemRarityResult } from "./rarity.js";
 import { analyzePobTree, lookupTreeNode } from "./tree.js";
 
 export interface PobAuditGearEntry {
@@ -38,6 +48,7 @@ export interface PobAuditGearEntry {
   corrupted?: boolean;
   is_swap: boolean;
   runes?: string[];
+  socket_bound_runes?: string[];
   key_mods: string[];
 }
 
@@ -162,6 +173,7 @@ export interface PobAuditResult {
       socket_name: string;
       occupied: boolean;
       jewel_name?: string;
+      nearby_notables?: string[];
     }>;
     empty_jewel_sockets: number;
     unknown_node_count: number;
@@ -195,6 +207,7 @@ export interface PobAuditResult {
   scaling_profile?: BuildScalingProfile;
   build_interactions?: BuildInteractionSummary;
   slot_constraints?: SlotConstraintLedger;
+  item_rarity?: BuildItemRarityResult;
   not_counted?: PobNotCountedLedger;
   slot_impacts?: SlotImpactEntry[];
 }
@@ -800,6 +813,8 @@ function estimateStaticXmlBaseline(build: ParsedPobBuild): StaticXmlBaseline {
 const OFFLINE_EXPLICIT_UNPARSED_RE =
   /\{custom\}|\b(?:unrecogni[sz]ed|unsupported|unknown\s+mod|unparsed)\b|^custom:/i;
 
+const RAVEN_TOUCHED_RE = /\braven[- ]touched\b/i;
+
 const OFFLINE_KNOWN_MOD_WORD_RE =
   /\b(?:increased|reduced|more|less|added|adds?|gain|gains|grants?|allocates?|cannot|never|always|your|you|enemies|enemy|allies|nearby|converted|counts?|immune|unaffected|lucky|unlucky|culled|culling|onslaught|phasing|tailwind|adrenaline|rage|fortif|corrupted|sanctified|mirrored|fractured|synthesised|split|double|triple|halved|ignore|ignores?|invert|inverts?|recover|regenerate|regeneration|leech|block|evade|evasion|armour|deflect|resistance|resist|life|mana|energy|shield|spirit|strength|dexterity|intelligence|attribute|damage|attack|cast|speed|critical|crit|level|skill|gem|socket|projectile|chain|fork|pierce|area|duration|cooldown|reservation|mana\s+cost|charge|bleed|ignite|poison|shock|chill|freeze|electrocute|impale|expose|exposure|curse|aura|herald|minion|totem|trap|mine|flask|charm|rarity|quantity|movement|stun|freeze|slow|blind|maim|hinder|wither|intimidate|unnerve|shatter|burn|hit|hits|kill|kills|weapon|shield|quiver|ring|amulet|belt|helm|gloves|boots|body|armour|staff|bow|crossbow|wand|sceptre|spear|mace|axe|sword|dagger|claw|flail)\b/i;
 
@@ -917,6 +932,8 @@ function buildOfflineNotCounted(
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
       const stripped = trimmed.replace(/\{[^}]*\}/g, "").trim();
+      // Raven-Touched (from Raven-Touched Shard socket-bound Helmet augment) is a recognized 2nd Anoint keyword.
+      if (RAVEN_TOUCHED_RE.test(stripped)) continue;
       const explicitUnparsed = OFFLINE_EXPLICIT_UNPARSED_RE.test(trimmed);
       const looksUnrecognized =
         !explicitUnparsed &&
@@ -1168,6 +1185,7 @@ function normalizeEngineNotCounted(
   const mergedUnparsed: Array<{ slot: string; line: string }> = [];
   const seenLines = new Set<string>();
   for (const l of [...unparsedRaw, ...fallback.unparsed_mod_lines]) {
+    if (RAVEN_TOUCHED_RE.test(l.line)) continue;
     const key = `${l.slot}\0${l.line}`;
     if (seenLines.has(key)) continue;
     seenLines.add(key);
@@ -1910,17 +1928,21 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     return Boolean(item.isSwap || /\b(?:Swap|Set 3)$/i.test(item.slot));
   };
 
-  const equipped: PobAuditGearEntry[] = build.items.map((item) => ({
-    slot: item.slot,
-    name: item.name,
-    base: item.base,
-    rarity: item.rarity,
-    ...(item.ilvl ? { ilvl: item.ilvl } : {}),
-    ...(item.corrupted ? { corrupted: true } : {}),
-    is_swap: isSwapItem(item),
-    ...(item.runes && item.runes.length > 0 ? { runes: item.runes } : {}),
-    key_mods: summarizeItemKeyMods(item),
-  }));
+  const equipped: PobAuditGearEntry[] = build.items.map((item) => {
+    const socketBoundRunes = (item.runes ?? []).filter((r) => isSocketBoundRune(r));
+    return {
+      slot: item.slot,
+      name: item.name,
+      base: item.base,
+      rarity: item.rarity,
+      ...(item.ilvl ? { ilvl: item.ilvl } : {}),
+      ...(item.corrupted ? { corrupted: true } : {}),
+      is_swap: isSwapItem(item),
+      ...(item.runes && item.runes.length > 0 ? { runes: item.runes } : {}),
+      ...(socketBoundRunes.length > 0 ? { socket_bound_runes: socketBoundRunes } : {}),
+      key_mods: summarizeItemKeyMods(item),
+    };
+  });
 
   const weapon_swap_items = build.items
     .filter((i) => isSwapItem(i))
@@ -2070,6 +2092,47 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     }
   }
 
+  // Socket-bound runes (e.g. Astrid's Creativity, Serle's Triumph, Legacy of ...) permanently lock their socket and can NEVER be replaced
+  const socketBoundSlots: string[] = [];
+  for (const item of build.items) {
+    const bound = (item.runes ?? []).filter((r) => isSocketBoundRune(r));
+    if (bound.length === 0) continue;
+    const swapTag = isSwapItem(item) ? " (swap)" : "";
+    socketBoundSlots.push(`${item.slot}${swapTag} (${item.name}: ${bound.join(", ")})`);
+  }
+  if (socketBoundSlots.length > 0) {
+    notable_interactions.push(
+      `SOCKET-BOUND rune(s) permanently locked on ${socketBoundSlots.join("; ")} — socket-bound runes can NEVER be replaced or overwritten once socketed, even with 0 crafted modifiers (never suggest swapping them out).`,
+    );
+  }
+
+  // Raven-Touched (from Raven-Touched Shard socket-bound Helmet augment) acts as a valid 2nd Anoint slot
+  for (const item of build.items) {
+    if (!/^helmet$/i.test(item.slot)) continue;
+    const hasRavenTouchedMod =
+      RAVEN_TOUCHED_RE.test(collectItemModText(item)) ||
+      (item.runes ?? []).some((r) => RAVEN_TOUCHED_RE.test(r));
+    if (!hasRavenTouchedMod) continue;
+    const swapTag = isSwapItem(item) ? " (swap)" : "";
+    notable_interactions.push(
+      `Raven-Touched on ${item.slot}${swapTag} (${item.name}) — recognized as a valid 2nd Anoint slot (Raven-Touched Shard, socket-bound CongealedMist Helmet augment, Limited to 1, requires level 60; never suggest replacing or overwriting it).`,
+    );
+  }
+
+  // Mageblood in PoE2 1.0: Divine Orbs reroll all 4 Legacy of ... modifiers (never suggest Divining Mageblood)
+  const magebloodItem = build.items.find((i) => /\bmageblood\b/i.test(i.name));
+  if (magebloodItem) {
+    notable_interactions.push(
+      "Mageblood equipped — NEVER suggest using a Divine Orb on Mageblood to roll its duplicate-effect %; in PoE2 1.0 a Divine Orb rerolls all 4 Legacy of ... modifiers.",
+    );
+    const mbLines = [...(magebloodItem.explicits ?? []), ...(magebloodItem.implicits ?? [])];
+    if (mbLines.some((l) => /legacy of silver/i.test(l))) {
+      notable_interactions.push(
+        "Mageblood Legacy of Silver grants 30% increased Skill Speed (NOT Onslaught — do NOT treat Silver Charm as redundant/dead; Silver Charm's Onslaught stacks with Legacy of Silver).",
+      );
+    }
+  }
+
   const staleOverlapSkills: string[] = [];
   for (const g of build.skillGroups) {
     if (!g.enabled) continue;
@@ -2093,6 +2156,17 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     );
   }
 
+  const removedSkillGroups = build.removedSkillGroups ?? [];
+  let removedSkillsWarning: string | null = null;
+  if (removedSkillGroups.length > 0) {
+    const details = removedSkillGroups.map((g) => {
+      const meta = [g.source, g.slot].filter(Boolean).join(", ");
+      return meta ? `${g.label} (${meta})` : g.label;
+    });
+    removedSkillsWarning = `${removedSkillGroups.length} stale removed="true" skill group(s) — delete in PoB2 to avoid false skill-slot overflow: ${details.join("; ")}.`;
+    notable_interactions.push(removedSkillsWarning);
+  }
+
   const hoiGroup = build.skillGroups.find(
     (g) => g.enabled && g.gems.some((gm) => gm.enabled && !gm.isSupport && /\bherald\s+of\s+ice\b/i.test(gm.name)),
   );
@@ -2111,6 +2185,15 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
 
   // Jewel summary & tree summary (tree & mainGroup computed above)
   const socketNameByNode = new Map(tree.jewel_sockets.map((s) => [s.node_id, s.socket_name]));
+
+  let landmarkMap = new Map<number, string[]>();
+  let radiusHints: RadiusJewelAuditHint[] = [];
+  try {
+    landmarkMap = getJewelSocketLandmarkMap(tree.jewel_sockets.map((s) => s.node_id));
+    radiusHints = auditRadiusJewelPlacements(build, tree);
+  } catch {
+    // Bundled tree pack unavailable; skip landmark and radius geometry analysis safely.
+  }
 
   const isBurstOrNonAs = isBurstOrNonAsScalingSkill(build.mainSkill, {
     dominantProfile: damage_breakdown.dominant_profile,
@@ -2137,12 +2220,16 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     keystones: tree.keystones.map((k) => k.name),
     notables: tree.notables.map((n) => ({ id: n.id, name: n.name })),
     ascendancy_notables: tree.ascendancy_notables.map((a) => a.name),
-    jewel_sockets: tree.jewel_sockets.map((s) => ({
-      node_id: s.node_id,
-      socket_name: s.socket_name,
-      occupied: s.occupied,
-      ...(s.jewel?.name ? { jewel_name: s.jewel.name } : {}),
-    })),
+    jewel_sockets: tree.jewel_sockets.map((s) => {
+      const nearby = landmarkMap.get(s.node_id);
+      return {
+        node_id: s.node_id,
+        socket_name: s.socket_name,
+        occupied: s.occupied,
+        ...(s.jewel?.name ? { jewel_name: s.jewel.name } : {}),
+        ...(nearby && nearby.length > 0 ? { nearby_notables: nearby } : {}),
+      };
+    }),
     empty_jewel_sockets: tree.empty_jewel_sockets,
     unknown_node_count: tree.unknown_node_ids.length,
   };
@@ -2566,7 +2653,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   if (tree.empty_jewel_sockets > 0) {
     const emptySockets = tree.jewel_sockets
       .filter((s) => s.allocated && !s.occupied)
-      .map((s) => `#${s.node_id} (${s.socket_name})`)
+      .map((s) => formatJewelSocketLabel(s.node_id, s.socket_name, landmarkMap.get(s.node_id)))
       .join(", ");
     pushBottleneck(
       "offence",
@@ -2574,6 +2661,30 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
       "Socket a 4-mod ilvl 78+ Jewel (or Unique Jewel) into each empty allocated socket.",
       "Reclaims up to 4 free passive-scale modifiers per empty socket.",
     );
+  }
+
+  // 9c-bis. Radius jewel placement audit (e.g. Against the Darkness / Time-Lost jewels)
+  for (const hint of radiusHints) {
+    if (hint.suboptimal) {
+      const targetLabel = hint.better_socket
+        ? formatJewelSocketLabel(
+            hint.better_socket.node_id,
+            hint.better_socket.socket_name,
+            hint.better_socket.nearby_notables,
+          )
+        : "another allocated non-Sinister Jewel Socket";
+      pushBottleneck(
+        "offence",
+        `Suboptimal radius jewel placement: ${hint.message}`,
+        `Move ${hint.jewel_name} to ${targetLabel}${hint.better_socket?.occupied ? ` (swap with ${hint.better_socket.jewel_name ?? "socketed jewel"})` : ""}.`,
+        hint.better_socket
+          ? formatCoverageDelta(hint.current_coverage, hint.better_socket)
+          : "Improves allocated Small Passive and Notable coverage inside jewel radius.",
+      );
+      notable_interactions.push(hint.message);
+    } else if (hint.resolution_mode === "hint_only") {
+      notable_interactions.push(hint.message);
+    }
   }
 
   // 9d. Incomplete Ascendancy points on endgame characters
@@ -2641,7 +2752,8 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     if (q.options && q.options.length > 0) {
       if (typeof rawVal === "string" && rawVal.trim() && rawVal.trim().toLowerCase() !== "none") {
         configuredChoices.push({ quest: questLabel, act: q.description, choice: rawVal.trim() });
-      } else {
+      } else if (!/interlude/i.test(q.description) && !/interlude/i.test(q.configKey)) {
+        // PoE2 1.0 removed Early Access Interludes in favor of Acts 5–6 — never recommend Interlude quests.
         missingOrDisabled.push({
           quest: questLabel,
           act: q.description,
@@ -2656,12 +2768,14 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     const enabled = rawVal !== false && rawVal !== "false";
     const statText = q.stat ?? "";
     if (!enabled) {
-      missingOrDisabled.push({
-        quest: questLabel,
-        act: q.description,
-        reward: statText,
-        status: "disabled",
-      });
+      if (!/interlude/i.test(q.description) && !/interlude/i.test(q.configKey)) {
+        missingOrDisabled.push({
+          quest: questLabel,
+          act: q.description,
+          reward: statText,
+          status: "disabled",
+        });
+      }
       continue;
     }
 
@@ -2682,7 +2796,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   if (missingRegular >= 2) {
     missingOrDisabled.push({
       quest: `Passive / Weapon Set Quest Points (${spentRegular}/${expectedRegularAtLevel})`,
-      act: "Campaign / Interludes / Epilogue",
+      act: "Campaign (Acts 1–6)",
       reward: `Missing ${missingRegular} passive skill point(s) out of level ${build.level} + ${questsPack.totals.weaponSetPoints} quest points`,
       status: "missing_points",
     });
@@ -2702,6 +2816,9 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   };
 
   const config_warnings: string[] = build.questRewardNote ? [build.questRewardNote] : [];
+  if (removedSkillsWarning) {
+    config_warnings.push(removedSkillsWarning);
+  }
   if (staticBaseline) {
     config_warnings.push(
       `Static XML baseline (estimation_method: "static_xml_baseline"): XML omitted <PlayerStat> pool tags, so Life/ES/EHP are conservatively estimated from level ${build.level} + parsed flat gear/tree mods (full DPS and defensive mitigation require PoB2 LuaJIT).`,
@@ -2767,6 +2884,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   const slot_impacts = opts.include_slot_impact
     ? opts.slotImpacts ?? computeOfflineSlotImpacts(build, life, es, ehp)
     : undefined;
+  const item_rarity = computeBuildItemRarity(build);
 
   return {
     build: {
@@ -2857,6 +2975,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     scaling_profile,
     build_interactions,
     slot_constraints,
+    item_rarity,
     not_counted,
     ...(slot_impacts !== undefined ? { slot_impacts } : {}),
   };
@@ -3374,8 +3493,10 @@ export async function comparePobBuildsWithEngine(
   bCodeOrXml: string,
   opts: PobCompareWithEngineOptions = {},
 ): Promise<PobCompareWithEngineResult> {
-  const aXml = decodePobCodeToXml(aCodeOrXml);
-  const bXml = decodePobCodeToXml(bCodeOrXml);
+  const [{ xml: aXml }, { xml: bXml }] = await Promise.all([
+    importBuild(aCodeOrXml),
+    importBuild(bCodeOrXml),
+  ]);
   const buildA = parsePobBuild(aXml);
   const buildB = parsePobBuild(bXml);
   const base = comparePobBuilds(buildA, buildB);
