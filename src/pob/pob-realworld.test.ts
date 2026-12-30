@@ -508,8 +508,8 @@ Implicits: 0
 });
 
 describe("PoE2 1.0.0 (Conquerors of Wraeclast) runes, spirit, supports, and audit readiness", () => {
-  it("reflects 1.0.0 Rune & Soul Core values, keeps Vision Rune legal, and enforces Soul Core of Quipolatl limit-1", () => {
-    expect(POE2_REMOVED_RUNES).not.toContain("Vision Rune");
+  it("reflects 1.0.0 Rune & Soul Core values, blocks Vision Rune, and enforces Soul Core of Quipolatl limit-1", () => {
+    expect(POE2_REMOVED_RUNES).toContain("Vision Rune");
     expect(POE2_REMOVED_RUNES).toContain("Legacy of Kingsguard Rune");
     expect(POE2_REMOVED_RUNES).toContain("Rune of the Ancients");
 

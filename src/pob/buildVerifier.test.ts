@@ -175,7 +175,7 @@ describe("verifyPobBuildInvariants", () => {
     expect(r2.violations.find((v) => v.id === "attr_dex_short")?.deficit).toBe(35);
   });
 
-  it("flags removed 1.0 supports, duplicate Lineage supports, and removed runes (without false-flagging live Vision or Tempered Runes)", () => {
+  it("flags removed 1.0 supports, duplicate Lineage supports, and removed runes (including Vision Rune, without false-flagging Perfect Vision Rune or Tempered Runes)", () => {
     const build = makeCleanBuild({
       items: [
         {
@@ -228,7 +228,7 @@ describe("verifyPobBuildInvariants", () => {
     expect(subjects).toContain("Rakiata's Flow");
     expect(subjects).toContain("Legacy of Kingsguard Rune");
     expect(subjects).toContain("Rune of the Ancients");
-    expect(subjects).not.toContain("Vision Rune");
+    expect(subjects).toContain("Vision Rune");
     expect(subjects).not.toContain("Greater Tempered Rune");
     expect(subjects).not.toContain("Perfect Vision Rune");
     expect(report.violations.find((v) => v.id === "duplicate_lineage_support")?.deficit).toBe(1);

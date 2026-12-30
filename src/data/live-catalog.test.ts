@@ -66,14 +66,14 @@ describe("live PoE 2 1.0 catalog guardrail", () => {
     expect(gf?.archetypes).toEqual(["minion"]);
   });
 
-  it("does not flag live PoE2 1.0 Vision Rune or Perfect Vision Rune as removed", () => {
+  it("flags legacy Vision Rune but does not flag live Perfect Vision Rune", () => {
     const xml = readFileSync(join(process.cwd(), "src", "eval", "fixtures", "pobs", "deadeye-ice-shot-lvl92.xml"), "utf8");
     const parsedPerfect = parsePobBuild(xml);
     parsedPerfect.items[0]!.runes = ["Perfect Vision Rune"];
     expect(auditPobBuild(parsedPerfect).migration_notes?.some((n) => n.flag === "removed_vision_rune_1_0") ?? false).toBe(false);
 
-    const parsedVision = parsePobBuild(xml);
-    parsedVision.items[0]!.runes = ["Vision Rune"];
-    expect(auditPobBuild(parsedVision).migration_notes?.some((n) => n.flag === "removed_vision_rune_1_0") ?? false).toBe(false);
+    const parsedLegacy = parsePobBuild(xml);
+    parsedLegacy.items[0]!.runes = ["Vision Rune"];
+    expect(auditPobBuild(parsedLegacy).migration_notes?.some((n) => n.flag === "removed_vision_rune_1_0")).toBe(true);
   });
 });

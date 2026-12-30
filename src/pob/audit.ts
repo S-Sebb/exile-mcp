@@ -1885,6 +1885,17 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     }
   }
 
+  const hasVisionRune = build.items.some((item) =>
+    (item.runes ?? []).some((r) => /^\s*vision rune\s*$/i.test(r)),
+  );
+  if (hasVisionRune) {
+    migration_notes.push({
+      flag: "removed_vision_rune_1_0",
+      severity: "low",
+      reason: "PoE2 1.0.0 migration: Vision Runes can no longer be obtained.",
+    });
+  }
+
   const charmItemsCount = build.items.filter((i) => /^Charm\s+\d+$/i.test(i.slot)).length;
   if (charmItemsCount > POE2_MAX_CHARM_SLOTS) {
     migration_notes.push({

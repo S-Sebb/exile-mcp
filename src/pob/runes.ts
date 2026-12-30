@@ -46,6 +46,7 @@ export interface RuneDef {
 }
 
 export const POE2_REMOVED_RUNES: readonly string[] = [
+  "Vision Rune",
   "Legacy of Kingsguard Rune",
   "Rune of the Ancients",
 ];

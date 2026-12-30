@@ -451,7 +451,17 @@ function scanRunesAndCores(
       const rune = rawRune.trim();
       if (!rune) continue;
 
-      if (/^legacy\s+of\s+kingsguard(?:\s+rune)?$/i.test(rune)) {
+      // Exact legacy "Vision Rune" ONLY — never flag Perfect/Greater/Lesser Vision Rune.
+      if (/^vision\s+rune$/i.test(rune)) {
+        addUniqueFinding(findings, seenKeys, {
+          severity: "breaking",
+          category: "rune",
+          subject: "Vision Rune",
+          detail: `Legacy "Vision Rune" in ${item.slot} (${item.name}) is no longer obtainable in PoE2 1.0.0 (Perfect/Greater/Lesser Vision Runes are separate tiers).`,
+          action: `Replace legacy Vision Rune in ${item.slot} with a valid 1.0.0 Rune or Soul Core.`,
+          source: "PoE2 1.0.0 Socketables (removed-ritual-omens-abyss-1-0)",
+        });
+      } else if (/^legacy\s+of\s+kingsguard(?:\s+rune)?$/i.test(rune)) {
         addUniqueFinding(findings, seenKeys, {
           severity: "breaking",
           category: "rune",

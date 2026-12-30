@@ -55,13 +55,13 @@ describe("poe2_rune_compare 1.0 Runes & Soul Cores comparator", () => {
     expect(res.candidates.indexOf(seske!)).toBeLessThan(res.candidates.indexOf(saqawal!));
   });
 
-  it("keeps live 1.0 Vision and Tempered Runes out of POE2_REMOVED_RUNES while blocking actually removed runes", async () => {
-    const liveRunes = ["Vision Rune", "Lesser Tempered Rune", "Tempered Rune", "Greater Tempered Rune"];
+  it("blocks Vision Rune and removed runes while keeping Tempered Runes unblocked", async () => {
+    const liveRunes = ["Lesser Tempered Rune", "Tempered Rune", "Greater Tempered Rune"];
     for (const name of liveRunes) {
       expect(POE2_REMOVED_RUNES).not.toContain(name);
       expect(isRemovedRune(name)).toBe(false);
     }
-    for (const name of ["Legacy of Kingsguard Rune", "Rune of the Ancients"]) {
+    for (const name of ["Vision Rune", "Legacy of Kingsguard Rune", "Rune of the Ancients"]) {
       expect(POE2_REMOVED_RUNES).toContain(name);
       expect(isRemovedRune(name)).toBe(true);
     }

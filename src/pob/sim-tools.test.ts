@@ -96,7 +96,7 @@ describe("analyzeBuildPatchImpact", () => {
     expect(bySubject(/Controlled Destruction/i)?.severity).toBe("buff");
   });
 
-  it("does not flag live PoE2 1.0 Vision Rune or Tempered Runes as removed", () => {
+  it("flags legacy Vision Rune but never false-flags Perfect Vision Rune or Tempered Runes", () => {
     const legacyBuild = makeSyntheticBuild({
       items: [
         {
@@ -105,7 +105,19 @@ describe("analyzeBuildPatchImpact", () => {
           base: "Kamasan Tiara",
           rarity: "rare",
           raw: "",
-          runes: ["Vision Rune", "Perfect Vision Rune"],
+          runes: ["Vision Rune"],
+        },
+      ],
+    });
+    const liveBuild = makeSyntheticBuild({
+      items: [
+        {
+          slot: "Helmet",
+          name: "New Circlet",
+          base: "Kamasan Tiara",
+          rarity: "rare",
+          raw: "",
+          runes: ["Perfect Vision Rune"],
         },
         {
           slot: "Weapon 1",
@@ -118,7 +130,10 @@ describe("analyzeBuildPatchImpact", () => {
       ],
     });
 
-    const res = analyzeBuildPatchImpact(legacyBuild);
+    const legacyRes = analyzeBuildPatchImpact(legacyBuild);
+    expect(legacyRes.findings.some((f) => f.subject === "Vision Rune" && f.severity === "breaking")).toBe(true);
+
+    const res = analyzeBuildPatchImpact(liveBuild);
     expect(res.findings.some((f) => /vision rune|tempered rune/i.test(f.subject))).toBe(false);
   });
 

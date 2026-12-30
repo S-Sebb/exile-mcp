@@ -195,6 +195,10 @@ function mergeStats(
   return merged;
 }
 
+function isLegacyVisionRune(name: string): boolean {
+  return /^vision\s+rune$/i.test(name);
+}
+
 function extractMaxGearReq(build: ParsedPobBuild, rawRe: RegExp): number {
   let maxReq = 0;
   for (const item of build.items) {
@@ -423,7 +427,16 @@ export function verifyPobBuildInvariants(
     for (const rawRune of item.runes ?? []) {
       const rune = normalizeRuneName(rawRune);
       if (!rune) continue;
-      if (isRemovedRune(rune)) {
+      if (isLegacyVisionRune(rune)) {
+        violations.push({
+          id: "removed_legacy_rune",
+          category: "legality",
+          severity: "error",
+          subject: rune,
+          message: `Legacy "${rune}" in ${item.slot} (${item.name}) was removed in PoE2 1.0 (Perfect/Greater/Lesser Vision Runes are separate tiers).`,
+          fix: `Replace legacy "${rune}" in ${item.slot} with a valid PoE2 1.0.1 rune or soul core.`,
+        });
+      } else if (isRemovedRune(rune)) {
         violations.push({
           id: "removed_legacy_rune",
           category: "legality",

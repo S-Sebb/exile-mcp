@@ -162,7 +162,14 @@ describe("analyzeBuildPatchImpact", () => {
     expect(dupFinding?.severity).toBe("breaking");
   });
 
-  it("does not flag live PoE2 1.0 Vision Rune, tiered Vision Runes, or Tempered Runes as removed", () => {
+  it("flags exact legacy Vision Rune only, never Perfect/Greater/Lesser Vision Rune or Tempered Runes", () => {
+    const legacy = makeBuild({
+      items: [
+        { slot: "Helmet", name: "Helm", base: "Cap", rarity: "rare", implicits: [], explicits: [], runes: ["Vision Rune"] },
+      ],
+    });
+    expect(analyzeBuildPatchImpact(legacy).findings.some((f) => f.subject === "Vision Rune" && f.severity === "breaking")).toBe(true);
+
     const live = makeBuild({
       items: [
         {
@@ -172,7 +179,7 @@ describe("analyzeBuildPatchImpact", () => {
           rarity: "rare",
           implicits: [],
           explicits: [],
-          runes: ["Vision Rune", "Perfect Vision Rune", "Greater Vision Rune", "Lesser Vision Rune"],
+          runes: ["Perfect Vision Rune", "Greater Vision Rune", "Lesser Vision Rune"],
         },
         {
           slot: "Weapon 1",
