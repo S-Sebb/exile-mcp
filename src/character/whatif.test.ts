@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { createServer, type Server } from "node:http";
+import { afterEach, describe, expect, it } from "vitest";
 import { characterFromParsed, type Character } from "./model.js";
-import { parsePobBuild } from "../pob/parser.js";
-import { whatIfGearChangeWarnings } from "./whatif.js";
+import { encodeXmlToPobCode, parsePobBuild } from "../pob/parser.js";
+import { runWhatIf, whatIfGearChangeWarnings } from "./whatif.js";
 
 describe("whatIfGearChangeWarnings", () => {
   it("excludes granted skills (Tree:, Item:, Default Attack) from the 9-slot cap when removing an Unset Ring", () => {
@@ -86,5 +87,1026 @@ describe("whatIfGearChangeWarnings", () => {
     </PathOfBuilding2>`);
     const ch = characterFromParsed(parsed, { kind: "pob-xml" });
     expect(ch.skills[0]?.source).toBe("Item:1:Sceptre");
+  });
+});
+
+describe("runWhatIf tankiness, exposure, sustain & charm invariants", () => {
+  let server: Server | undefined;
+
+  afterEach(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    }
+  });
+
+  async function mockEngine(beforeStats: Record<string, number>, afterStats: Record<string, number>) {
+    server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              before: { stats: beforeStats, skills: [] },
+              after: { stats: afterStats, skills: [] },
+              warnings: [],
+            },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    return { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+  }
+
+  it("flags all four new regression invariants and keeps payload well under 48 KB", async () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="92" mainSocketGroup="1"/>
+      <Tree activeSpec="1"><Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492,49874"/></Tree>
+      <Skills>
+        <Skill enabled="true"><Gem nameSpec="Eviscerate" level="20" enabled="true"/></Skill>
+      </Skills>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: MAGIC\nGrounding Charm\nGrounding Charm\nImplicits: 1\nUsed when you become Shocked</Item>
+        <Item id="2">Rarity: MAGIC\nUltimate Mana Flask\nMana Flask\nImplicits: 0</Item>
+        <ItemSet id="1">
+          <Slot name="Charm 1" itemId="1"/>
+          <Slot name="Flask 2" itemId="2"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding2>`;
+    const pobCode = encodeXmlToPobCode(xml);
+    const env = await mockEngine(
+      {
+        CombinedDPS: 1_000_000,
+        TotalEHP: 48_000,
+        Life: 4_000,
+        Armour: 32_000,
+        PhysicalMaximumHitTaken: 22_000,
+        FireResist: 75,
+        FireResistOverCap: 30,
+        ColdResist: 75,
+        ColdResistOverCap: 30,
+        LightningResist: 75,
+        LightningResistOverCap: 30,
+        ChaosResist: 75,
+        LifePerSecondCost: 1_200,
+        LifeLeechGainRate: 1_100,
+        LifeRegenRecovery: 200,
+      },
+      {
+        CombinedDPS: 1_250_000,
+        TotalEHP: 31_000,
+        Life: 4_000,
+        Armour: 7_415,
+        PhysicalMaximumHitTaken: 13_000,
+        FireResist: 75,
+        FireResistOverCap: 10,
+        ColdResist: 75,
+        ColdResistOverCap: 30,
+        LightningResist: 75,
+        LightningResistOverCap: 12,
+        ChaosResist: 75,
+        LifePerSecondCost: 3_500,
+        LifeLeechGainRate: 507,
+        LifeRegenRecovery: 150,
+      },
+    );
+
+    const res = await runWhatIf(
+      pobCode,
+      [
+        { type: "unallocate", nodes: [28492] },
+        {
+          type: "equip_item",
+          slot: "Charm 1",
+          item_text: "Rarity: MAGIC\nSilver Charm\nSilver Charm\nImplicits: 1\nUsed when you kill a Rare",
+        },
+        {
+          type: "equip_item",
+          slot: "Flask 2",
+          item_text: "Rarity: UNIQUE\nCradle of Blood\nAnemic Flask\nImplicits: 0\nNo Mana Recovery",
+        },
+      ],
+      { env },
+    );
+
+    expect(res.invariants_passed).toBe(false);
+    const ids = new Set(res.invariant_regressions.map((r) => r.id));
+    expect(ids.has("breaks_exposure_overcap")).toBe(true);
+    expect(ids.has("breaks_self_sustain")).toBe(true);
+    expect(ids.has("breaks_ailment_charm_coverage")).toBe(true);
+    expect(ids.has("drops_ehp_or_armour_sharply")).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(res), "utf8")).toBeLessThan(48 * 1024);
+  });
+
+  it("does not false-positive when a jewel swap improves or preserves tankiness, overcap, sustain, and immunity", async () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="92" mainSocketGroup="1"/>
+      <Tree activeSpec="1">
+        <Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492">
+          <Sockets><Socket nodeId="26725" itemId="1"/></Sockets>
+        </Spec>
+      </Tree>
+      <Skills>
+        <Skill enabled="true"><Gem nameSpec="Eviscerate" level="20" enabled="true"/></Skill>
+      </Skills>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE\nShock Jewel\nRuby\nImplicits: 0\nImmune to Shock</Item>
+        <ItemSet id="1"/>
+      </Items>
+    </PathOfBuilding2>`;
+    const pobCode = encodeXmlToPobCode(xml);
+    const env = await mockEngine(
+      {
+        CombinedDPS: 1_000_000,
+        TotalEHP: 40_000,
+        Life: 3_800,
+        Armour: 24_000,
+        PhysicalMaximumHitTaken: 18_000,
+        FireResist: 75,
+        FireResistOverCap: 20,
+        ColdResist: 75,
+        ColdResistOverCap: 35,
+        LightningResist: 75,
+        LightningResistOverCap: 35,
+        ChaosResist: 75,
+        LifePerSecondCost: 1_000,
+        LifeLeechGainRate: 900,
+        LifeRegenRecovery: 200,
+      },
+      {
+        CombinedDPS: 1_080_000,
+        TotalEHP: 46_000,
+        Life: 4_000,
+        Armour: 27_000,
+        PhysicalMaximumHitTaken: 20_500,
+        FireResist: 75,
+        FireResistOverCap: 32,
+        ColdResist: 75,
+        ColdResistOverCap: 35,
+        LightningResist: 75,
+        LightningResistOverCap: 35,
+        ChaosResist: 75,
+        LifePerSecondCost: 1_000,
+        LifeLeechGainRate: 1_100,
+        LifeRegenRecovery: 220,
+      },
+    );
+
+    const res = await runWhatIf(
+      pobCode,
+      [
+        {
+          type: "socket_jewel",
+          node_id: 26725,
+          item_text: "Rarity: RARE\nUpgraded Jewel\nRuby\nImplicits: 0\nImmune to Elemental Ailments\n+12% to Fire Resistance",
+        },
+      ],
+      { env },
+    );
+
+    expect(res.invariants_passed).toBe(true);
+    expect(res.invariant_regressions).toEqual([]);
+  });
+});
+
+describe("runWhatIf multi-weapon-set / multi-skill simulation gate", () => {
+  let server: Server | undefined;
+
+  afterEach(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    }
+  });
+
+  const twoSetXml = `<PathOfBuilding2>
+    <Build className="Duelist" ascendClassName="Master at Arms" level="92" mainSocketGroup="1"/>
+    <Tree activeSpec="1"><Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492"/></Tree>
+    <Skills activeSkillSet="1">
+      <Skill enabled="true" mainActiveSkill="1" set1="true" set2="false">
+        <Gem nameSpec="Sandblast" level="20" enabled="true"/>
+        <Gem nameSpec="Stun II Support" level="20" enabled="true" skillId="SupportStunII"/>
+      </Skill>
+      <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+        <Gem nameSpec="Eviscerate" level="20" enabled="true"/>
+        <Gem nameSpec="Rageforged II Support" level="20" enabled="true" skillId="SupportRageforgedII"/>
+      </Skill>
+    </Skills>
+    <Items activeItemSet="1">
+      <ItemSet id="1"/>
+    </Items>
+  </PathOfBuilding2>`;
+
+  it("auto-evaluates WS1 + WS2, reuses primary call, and gates WS2 self-drain + 0% Exposure overcap", async () => {
+    const requests: Array<{ activeWeaponSet?: number; mainSkill?: string | number }> = [];
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { args?: { activeWeaponSet?: number; mainSkill?: string | number } };
+        const reqArgs = parsed.args ?? {};
+        requests.push(reqArgs);
+        res.setHeader("content-type", "application/json");
+        const isWs2 = reqArgs.activeWeaponSet === 2 || reqArgs.mainSkill === "Eviscerate";
+        if (!isWs2) {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: {
+                before: {
+                  stats: {
+                    CombinedDPS: 850_000,
+                    TotalEHP: 44_000,
+                    Armour: 26_000,
+                    FireResist: 75,
+                    FireResistOverCap: 35,
+                    ColdResist: 75,
+                    ColdResistOverCap: 35,
+                    LightningResist: 75,
+                    LightningResistOverCap: 35,
+                    LifePerSecondCost: 600,
+                    LifeLeechGainRate: 900,
+                    LifeRegenRecovery: 200,
+                    ManaPerSecondCost: 80,
+                    ManaRegenRecovery: 120,
+                  },
+                  skills: [],
+                },
+                after: {
+                  stats: {
+                    CombinedDPS: 920_000,
+                    TotalEHP: 45_000,
+                    Armour: 28_000,
+                    FireResist: 75,
+                    FireResistOverCap: 30,
+                    ColdResist: 75,
+                    ColdResistOverCap: 32,
+                    LightningResist: 75,
+                    LightningResistOverCap: 30,
+                    LifePerSecondCost: 600,
+                    LifeLeechGainRate: 900,
+                    LifeRegenRecovery: 200,
+                    ManaPerSecondCost: 80,
+                    ManaRegenRecovery: 120,
+                  },
+                  skills: [],
+                },
+                active_weapon_set: 1,
+                main_skill: "Sandblast",
+                main_socket_group: 1,
+                warnings: [],
+              },
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              before: {
+                stats: {
+                  CombinedDPS: 1_100_000,
+                  TotalEHP: 42_000,
+                  Armour: 25_000,
+                  FireResist: 75,
+                  FireResistOverCap: 30,
+                  ColdResist: 75,
+                  ColdResistOverCap: 30,
+                  LightningResist: 75,
+                  LightningResistOverCap: 30,
+                  LifePerSecondCost: 700,
+                  LifeLeechGainRate: 800,
+                  LifeRegenRecovery: 150,
+                  ManaPerSecondCost: 50,
+                  ManaRegenRecovery: 90,
+                },
+                skills: [],
+              },
+              after: {
+                stats: {
+                  CombinedDPS: 1_350_000,
+                  TotalEHP: 39_000,
+                  Armour: 24_000,
+                  FireResist: 75,
+                  FireResistOverCap: 0,
+                  ColdResist: 75,
+                  ColdResistOverCap: 30,
+                  LightningResist: 75,
+                  LightningResistOverCap: 30,
+                  LifePerSecondCost: 1_400,
+                  LifeLeechGainRate: 600,
+                  LifeRegenRecovery: 150,
+                  ManaPerSecondCost: 50,
+                  ManaRegenRecovery: 90,
+                },
+                skills: [],
+              },
+              active_weapon_set: 2,
+              main_skill: "Eviscerate",
+              main_socket_group: 2,
+              warnings: [],
+            },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const res = await runWhatIf(
+      encodeXmlToPobCode(twoSetXml),
+      [{ type: "config", key: "enemyIsBoss", value: "Pinnacle" }],
+      { env },
+    );
+
+    // Primary call evaluated WS1 Sandblast, reused for multi_ws_summary; only 1 extra call for WS2 Eviscerate.
+    expect(requests).toHaveLength(2);
+    expect(res.multi_ws_summary).toHaveLength(2);
+    const ws1 = res.multi_ws_summary!.find((m) => m.skill === "Sandblast")!;
+    const ws2 = res.multi_ws_summary!.find((m) => m.skill === "Eviscerate")!;
+    expect(ws1).toMatchObject({
+      skill: "Sandblast",
+      weapon_set: 1,
+      dps: 920_000,
+      ehp: 45_000,
+      armour: 28_000,
+      worst_exposed_res_pct: 75,
+      net_life_sustain_per_sec: 500,
+      net_mana_sustain_per_sec: 40,
+      self_drain_alert: false,
+      self_drain_active: false,
+      exposure_alert: false,
+      exposure_under_cap: false,
+    });
+    expect(ws2).toMatchObject({
+      skill: "Eviscerate",
+      weapon_set: 2,
+      dps: 1_350_000,
+      ehp: 39_000,
+      armour: 24_000,
+      worst_exposed_res_pct: 45,
+      net_life_sustain_per_sec: -650,
+      net_mana_sustain_per_sec: 40,
+      self_drain_alert: true,
+      self_drain_active: true,
+      exposure_alert: true,
+      exposure_under_cap: true,
+    });
+    expect(res.invariants_passed).toBe(false);
+    expect(res.invariant_regressions.some((r) => r.id === "breaks_self_sustain" && /WS2.*Eviscerate/i.test(r.message))).toBe(true);
+    expect(res.invariant_regressions.some((r) => r.id === "breaks_exposure_overcap" && /WS2.*Eviscerate/i.test(r.message))).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(res), "utf8")).toBeLessThan(48 * 1024);
+  });
+
+  it("caps evaluated skills at 4 when evaluateAllActiveSkills=true and respects evaluateAllActiveSkills=false", async () => {
+    const sixSkillXml = `<PathOfBuilding2>
+      <Build className="Ranger" ascendClassName="Deadeye" level="90" mainSocketGroup="1"/>
+      <Skills activeSkillSet="1">
+        ${Array.from({ length: 6 }, (_, idx) => `<Skill enabled="true" set1="true" set2="${idx === 1 ? "true" : "false"}"><Gem nameSpec="Skill ${idx + 1}" level="20" enabled="true"/></Skill>`).join("\n")}
+      </Skills>
+    </PathOfBuilding2>`;
+    let callCount = 0;
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        callCount += 1;
+        const parsed = JSON.parse(body) as { args?: { mainSkill?: string; activeWeaponSet?: number } };
+        const snap = { stats: { CombinedDPS: 100_000, TotalEHP: 20_000, Armour: 5_000, FireResist: 75, FireResistOverCap: 35, ColdResist: 75, ColdResistOverCap: 35, LightningResist: 75, LightningResistOverCap: 35 }, skills: [] };
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              before: snap,
+              after: snap,
+              active_weapon_set: parsed.args?.activeWeaponSet ?? 1,
+              main_skill: parsed.args?.mainSkill ?? "Skill 1",
+              warnings: [],
+            },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const capped = await runWhatIf(encodeXmlToPobCode(sixSkillXml), [], { env, evaluateAllActiveSkills: true });
+    expect(capped.multi_ws_summary).toHaveLength(4);
+    expect(callCount).toBe(4);
+
+    callCount = 0;
+    const disabled = await runWhatIf(encodeXmlToPobCode(sixSkillXml), [], { env, evaluateAllActiveSkills: false });
+    expect(disabled.multi_ws_summary).toBeUndefined();
+    expect(callCount).toBe(1);
+  });
+
+  it("records per-skill error without crashing when a secondary weapon set fails", async () => {
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { args?: { activeWeaponSet?: number } };
+        res.setHeader("content-type", "application/json");
+        if (parsed.args?.activeWeaponSet === 2) {
+          res.end(JSON.stringify({ ok: false, error: "weapon mismatch on set 2" }));
+          return;
+        }
+        const snap = { stats: { CombinedDPS: 500_000, TotalEHP: 30_000, Armour: 15_000, FireResist: 75, FireResistOverCap: 30, ColdResist: 75, ColdResistOverCap: 30, LightningResist: 75, LightningResistOverCap: 30 }, skills: [] };
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { before: snap, after: snap, active_weapon_set: 1, main_skill: "Sandblast", main_socket_group: 1, warnings: [] },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const res = await runWhatIf(encodeXmlToPobCode(twoSetXml), [], { env });
+    expect(res.multi_ws_summary).toHaveLength(2);
+    const ws1 = res.multi_ws_summary!.find((m) => m.skill === "Sandblast")!;
+    const ws2 = res.multi_ws_summary!.find((m) => m.skill === "Eviscerate")!;
+    expect(ws1.dps).toBe(500_000);
+    expect(ws2.error).toMatch(/weapon mismatch on set 2/i);
+    expect(ws2.dps).toBeNull();
+    expect(ws2.self_drain_active).toBe(false);
+    expect(ws2.exposure_under_cap).toBe(false);
+  });
+
+  it("flags self_drain_active and exposure_under_cap on pre-existing deadly WS2 even when delta alerts are false", async () => {
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { args?: { activeWeaponSet?: number; mainSkill?: string | number } };
+        const reqArgs = parsed.args ?? {};
+        res.setHeader("content-type", "application/json");
+        const isWs2 = reqArgs.activeWeaponSet === 2 || reqArgs.mainSkill === "Eviscerate";
+        if (!isWs2) {
+          // WS1 has mild non-alerting deficits (-20 life/s, -4 mana/s) and raised max res (80%) still under cap post-Exposure (78%)
+          const ws1Snap = {
+            stats: {
+              CombinedDPS: 900_000,
+              TotalEHP: 42_000,
+              Armour: 26_000,
+              FireResist: 80,
+              FireResistMax: 80,
+              FireResistOverCap: 28,
+              ColdResist: 75,
+              ColdResistOverCap: 30,
+              LightningResist: 75,
+              LightningResistOverCap: 30,
+              LifePerSecondCost: 520,
+              LifeLeechGainRate: 500,
+              LifeRegenRecovery: 0,
+              ManaPerSecondCost: 104,
+              ManaRegenRecovery: 100,
+            },
+            skills: [],
+          };
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: { before: ws1Snap, after: ws1Snap, active_weapon_set: 1, main_skill: "Sandblast", main_socket_group: 1, warnings: [] },
+            }),
+          );
+          return;
+        }
+        // Baseline WS2 matches live bug: worst_exposed_res_pct=49, net_life_sustain_per_sec=-2853.41, unchanged before/after
+        const ws2Snap = {
+          stats: {
+            CombinedDPS: 1_400_000,
+            TotalEHP: 36_000,
+            Armour: 22_000,
+            FireResist: 75,
+            FireResistOverCap: 4,
+            ColdResist: 75,
+            ColdResistOverCap: 30,
+            LightningResist: 75,
+            LightningResistOverCap: 30,
+            LifePerSecondCost: 3_500,
+            LifeLeechGainRate: 646.59,
+            LifeRegenRecovery: 0,
+            ManaPerSecondCost: 60,
+            ManaRegenRecovery: 54,
+          },
+          skills: [],
+        };
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { before: ws2Snap, after: ws2Snap, active_weapon_set: 2, main_skill: "Eviscerate", main_socket_group: 2, warnings: [] },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const res = await runWhatIf(encodeXmlToPobCode(twoSetXml), [], { env });
+    expect(res.multi_ws_summary).toHaveLength(2);
+
+    const ws1 = res.multi_ws_summary!.find((m) => m.skill === "Sandblast")!;
+    expect(ws1).toMatchObject({
+      skill: "Sandblast",
+      weapon_set: 1,
+      worst_exposed_res_pct: 75,
+      net_life_sustain_per_sec: -20,
+      net_mana_sustain_per_sec: -4,
+      self_drain_alert: false,
+      self_drain_active: false,
+      exposure_alert: false,
+      exposure_under_cap: true,
+    });
+
+    const ws2 = res.multi_ws_summary!.find((m) => m.skill === "Eviscerate")!;
+    expect(ws2).toMatchObject({
+      skill: "Eviscerate",
+      weapon_set: 2,
+      worst_exposed_res_pct: 49,
+      net_life_sustain_per_sec: -2853.41,
+      net_mana_sustain_per_sec: -6,
+      self_drain_alert: false,
+      self_drain_active: true,
+      exposure_alert: false,
+      exposure_under_cap: true,
+    });
+    expect(ws2.alerts?.some((a) => /pre-existing/i.test(a) && /49%/.test(a))).toBe(true);
+    expect(ws2.alerts?.some((a) => /pre-existing/i.test(a) && /-2853\.41\/s/.test(a))).toBe(true);
+    expect(ws2.alerts?.some((a) => /pre-existing/i.test(a) && /-6\/s/.test(a))).toBe(true);
+  });
+
+  it("prefers positive-DPS Sandblast + Life-cost Eviscerate over 0-DPS Shock and Awe on WS2 when simulating WS1 Shroud", async () => {
+    const shroudMultiWs2Xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="95" mainSocketGroup="1"/>
+      <Tree activeSpec="1"><Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492"/></Tree>
+      <Skills activeSkillSet="1">
+        <Skill enabled="true" mainActiveSkill="1" set1="true" set2="false">
+          <Gem nameSpec="Shroud" level="20" enabled="true"/>
+          <Gem nameSpec="Concentrated Effect Support" level="20" enabled="true" skillId="SupportConc"/>
+          <Gem nameSpec="Martial Tempo Support" level="20" enabled="true" skillId="SupportTempo"/>
+          <Gem nameSpec="Close Combat Support" level="20" enabled="true" skillId="SupportClose"/>
+          <Gem nameSpec="Primal Armament Support" level="20" enabled="true" skillId="SupportPrimal"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Shock and Awe" level="20" enabled="true"/>
+          <Gem nameSpec="Pursuit III Support" level="20" enabled="true" skillId="SupportPursuit3"/>
+          <Gem nameSpec="Martial Tempo Support" level="20" enabled="true" skillId="SupportTempo2"/>
+          <Gem nameSpec="Elemental Focus Support" level="20" enabled="true" skillId="SupportEleFocus"/>
+          <Gem nameSpec="Innervate Support" level="20" enabled="true" skillId="SupportInnervate"/>
+          <Gem nameSpec="Longshot Support" level="20" enabled="true" skillId="SupportLongshot"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Sandblast" level="20" enabled="true"/>
+          <Gem nameSpec="Stun II Support" level="20" enabled="true" skillId="SupportStunII"/>
+          <Gem nameSpec="Martial Tempo Support" level="20" enabled="true" skillId="SupportTempo3"/>
+          <Gem nameSpec="Close Combat Support" level="20" enabled="true" skillId="SupportClose2"/>
+          <Gem nameSpec="Brutality Support" level="20" enabled="true" skillId="SupportBrut"/>
+          <Gem nameSpec="Rageforged Support" level="20" enabled="true" skillId="SupportRage"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Eviscerate" level="20" enabled="true"/>
+          <Gem nameSpec="Atalui's Bloodletting" level="20" enabled="true" skillId="SupportAtalui"/>
+          <Gem nameSpec="Rageforged II Support" level="20" enabled="true" skillId="SupportRage2"/>
+          <Gem nameSpec="Brutality Support" level="20" enabled="true" skillId="SupportBrut2"/>
+          <Gem nameSpec="Heft Support" level="20" enabled="true" skillId="SupportHeft"/>
+          <Gem nameSpec="Concentrated Effect Support" level="20" enabled="true" skillId="SupportConc2"/>
+        </Skill>
+      </Skills>
+      <Items activeItemSet="1"><ItemSet id="1"/></Items>
+    </PathOfBuilding2>`;
+
+    const probedSkills: Array<{ ws?: number; skill?: string | number }> = [];
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { args?: { activeWeaponSet?: number; mainSkill?: string | number } };
+        const reqArgs = parsed.args ?? {};
+        probedSkills.push({ ws: reqArgs.activeWeaponSet, skill: reqArgs.mainSkill });
+        res.setHeader("content-type", "application/json");
+        const baseRes = {
+          FireResist: 75,
+          FireResistOverCap: 35,
+          ColdResist: 75,
+          ColdResistOverCap: 35,
+          LightningResist: 75,
+          LightningResistOverCap: 35,
+        };
+        if (reqArgs.mainSkill === "Sandblast") {
+          const snap = {
+            stats: {
+              CombinedDPS: 342_953,
+              TotalEHP: 42_000,
+              Armour: 24_000,
+              ...baseRes,
+              LifePerSecondCost: 400,
+              LifeLeechGainRate: 700,
+              LifeRegenRecovery: 100,
+            },
+            skills: [],
+          };
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: { before: snap, after: snap, active_weapon_set: 2, main_skill: "Sandblast", main_socket_group: 3, warnings: [] },
+            }),
+          );
+          return;
+        }
+        if (reqArgs.mainSkill === "Eviscerate") {
+          const snap = {
+            stats: {
+              CombinedDPS: 11_477_516,
+              TotalEHP: 40_000,
+              Armour: 22_000,
+              ...baseRes,
+              LifePerSecondCost: 3_628.2,
+              LifeLeechGainRate: 500,
+              LifeRegenRecovery: 100,
+            },
+            skills: [],
+          };
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: { before: snap, after: snap, active_weapon_set: 2, main_skill: "Eviscerate", main_socket_group: 4, warnings: [] },
+            }),
+          );
+          return;
+        }
+        if (reqArgs.mainSkill === "Shock and Awe") {
+          const snap = { stats: { CombinedDPS: 0, TotalEHP: 40_000, Armour: 22_000, ...baseRes }, skills: [] };
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: { before: snap, after: snap, active_weapon_set: 2, main_skill: "Shock and Awe", main_socket_group: 2, warnings: [] },
+            }),
+          );
+          return;
+        }
+        // Primary call: WS1 Shroud with per-skill DPS reported in after.skills
+        const primarySnap = {
+          stats: {
+            CombinedDPS: 500_000,
+            TotalEHP: 46_000,
+            Armour: 28_000,
+            ...baseRes,
+            LifePerSecondCost: 0,
+            LifeLeechGainRate: 500,
+            LifeRegenRecovery: 100,
+          },
+          skills: [
+            { index: 1, label: "Shroud", skill: "Shroud", main: true, CombinedDPS: 500_000 },
+            { index: 2, label: "Shock and Awe", skill: "Shock and Awe", main: false, CombinedDPS: 0 },
+            { index: 3, label: "Sandblast", skill: "Sandblast", main: false, CombinedDPS: 342_953 },
+            { index: 4, label: "Eviscerate", skill: "Eviscerate", main: false, CombinedDPS: 11_477_516 },
+          ],
+        };
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { before: primarySnap, after: primarySnap, active_weapon_set: 1, main_skill: "Shroud", main_socket_group: 1, warnings: [] },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const res = await runWhatIf(encodeXmlToPobCode(shroudMultiWs2Xml), [], {
+      env,
+      activeWeaponSet: 1,
+      includeSkillDps: true,
+    });
+
+    expect(res.multi_ws_summary).toBeDefined();
+    const names = res.multi_ws_summary!.map((m) => m.skill);
+    expect(names).toContain("Shroud");
+    expect(names).toContain("Sandblast");
+    expect(names).toContain("Eviscerate");
+    expect(names).not.toContain("Shock and Awe");
+
+    const evisc = res.multi_ws_summary!.find((m) => m.skill === "Eviscerate")!;
+    expect(evisc).toMatchObject({
+      weapon_set: 2,
+      dps: 11_477_516,
+      net_life_sustain_per_sec: -3028.2,
+      self_drain_active: true,
+    });
+    const sandblast = res.multi_ws_summary!.find((m) => m.skill === "Sandblast")!;
+    expect(sandblast).toMatchObject({
+      weapon_set: 2,
+      dps: 342_953,
+      self_drain_active: false,
+    });
+    expect(probedSkills.some((p) => p.skill === "Shock and Awe")).toBe(false);
+  });
+
+  it("keeps both Sandblast and Life-cost Eviscerate even when raw.after.skills is omitted (default skipSkillDps) and demotes meta/herald skills", async () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="95" mainSocketGroup="1"/>
+      <Tree activeSpec="1"><Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492"/></Tree>
+      <Skills activeSkillSet="1">
+        <Skill enabled="true" mainActiveSkill="1" set1="true" set2="false">
+          <Gem nameSpec="Shroud" level="20" enabled="true"/>
+          <Gem nameSpec="Concentrated Effect Support" level="20" enabled="true" skillId="SupportConc"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Herald of Thunder" level="20" enabled="true"/>
+          <Gem nameSpec="Innervate Support" level="20" enabled="true" skillId="SupportInnervate"/>
+          <Gem nameSpec="Longshot Support" level="20" enabled="true" skillId="SupportLongshot"/>
+          <Gem nameSpec="Elemental Focus Support" level="20" enabled="true" skillId="SupportEleFocus"/>
+          <Gem nameSpec="Martial Tempo Support" level="20" enabled="true" skillId="SupportTempo2"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Cast on Critical" level="20" enabled="true"/>
+          <Gem nameSpec="Comet" level="20" enabled="true"/>
+          <Gem nameSpec="Concentrated Effect Support" level="20" enabled="true" skillId="SupportConc3"/>
+          <Gem nameSpec="Spell Echo Support" level="20" enabled="true" skillId="SupportEcho"/>
+          <Gem nameSpec="Elemental Focus Support" level="20" enabled="true" skillId="SupportEleFocus2"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Sandblast" level="20" enabled="true"/>
+          <Gem nameSpec="Stun II Support" level="20" enabled="true" skillId="SupportStunII"/>
+          <Gem nameSpec="Brutality Support" level="20" enabled="true" skillId="SupportBrut"/>
+          <Gem nameSpec="Martial Tempo Support" level="20" enabled="true" skillId="SupportTempo3"/>
+          <Gem nameSpec="Close Combat Support" level="20" enabled="true" skillId="SupportClose2"/>
+        </Skill>
+        <Skill enabled="true" mainActiveSkill="1" set1="false" set2="true">
+          <Gem nameSpec="Eviscerate" level="20" enabled="true"/>
+          <Gem nameSpec="Lifetap" level="20" enabled="true" skillId="SupportLifetap"/>
+          <Gem nameSpec="Brutality Support" level="20" enabled="true" skillId="SupportBrut2"/>
+          <Gem nameSpec="Heft Support" level="20" enabled="true" skillId="SupportHeft"/>
+        </Skill>
+      </Skills>
+      <Items activeItemSet="1"><ItemSet id="1"/></Items>
+    </PathOfBuilding2>`;
+
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { args?: { activeWeaponSet?: number; mainSkill?: string | number } };
+        const reqArgs = parsed.args ?? {};
+        res.setHeader("content-type", "application/json");
+        const isEvisc = reqArgs.mainSkill === "Eviscerate";
+        const snap = {
+          stats: {
+            CombinedDPS: isEvisc ? 9_000_000 : 300_000,
+            TotalEHP: 40_000,
+            Armour: 22_000,
+            FireResist: 75,
+            FireResistOverCap: 35,
+            ColdResist: 75,
+            ColdResistOverCap: 35,
+            LightningResist: 75,
+            LightningResistOverCap: 35,
+            LifePerSecondCost: isEvisc ? 2_500 : 0,
+            LifeLeechGainRate: 400,
+            LifeRegenRecovery: 100,
+          },
+          skills: [],
+        };
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              before: snap,
+              after: snap,
+              active_weapon_set: reqArgs.activeWeaponSet ?? 1,
+              main_skill: reqArgs.mainSkill ?? "Shroud",
+              main_socket_group: reqArgs.mainSkill === "Eviscerate" ? 5 : reqArgs.mainSkill === "Sandblast" ? 4 : 1,
+              warnings: [],
+            },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const res = await runWhatIf(encodeXmlToPobCode(xml), [], { env, activeWeaponSet: 1 });
+    const names = res.multi_ws_summary!.map((m) => m.skill);
+    expect(names).toContain("Shroud");
+    expect(names).toContain("Sandblast");
+    expect(names).toContain("Eviscerate");
+    expect(res.multi_ws_summary!.find((m) => m.skill === "Eviscerate")?.self_drain_active).toBe(true);
+    expect(res.multi_ws_summary!.length).toBeLessThanOrEqual(4);
+  });
+});
+
+describe("Wave 3 systemic guards: socket-bound runes, non-Shaman Bonded hygiene, gem silent-drop & 9-group note", () => {
+  let server: Server | undefined;
+
+  afterEach(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    }
+  });
+
+  it("detects Uhtred's Sidereus via 'Can roll Chronomancy modifiers', flags socket-count discrepancy, and ignores Grasping Mail base implicit", async () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="94" mainSocketGroup="1"/>
+      <Tree activeSpec="1"><Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492"/></Tree>
+      <Skills>
+        <Skill enabled="true"><Gem nameSpec="Eviscerate" level="20" enabled="true"/></Skill>
+      </Skills>
+      <Items activeItemSet="1"><ItemSet id="1"/></Items>
+    </PathOfBuilding2>`;
+    const snap = { stats: { CombinedDPS: 1_000_000, TotalEHP: 40_000 }, skills: [] };
+    server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: true, result: { before: snap, after: snap, warnings: [] } }));
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const glyphLeagueBoots = [
+      "Rarity: RARE",
+      "Glyph League",
+      "Secutor Greaves",
+      "Sockets: S S",
+      "Rune: Soul Core of Tacati",
+      "Rune: Soul Core of Tacati",
+      "Implicits: 3",
+      "{enchant}{rune}Can roll Chronomancy modifiers",
+      "{enchant}{rune}+12% to Chaos Resistance",
+      "{enchant}{rune}+12% to Chaos Resistance",
+      "35% increased Movement Speed",
+    ].join("\n");
+
+    const res = await runWhatIf(
+      encodeXmlToPobCode(xml),
+      [{ type: "equip_item", slot: "Boots", item_text: glyphLeagueBoots }],
+      { env },
+    );
+
+    expect(
+      res.warnings.some((w) =>
+        /Socket-bound rune on Boots \(Uhtred's Sidereus — "Can roll Chronomancy modifiers"\): permanently locks 1 socket/i.test(w),
+      ),
+    ).toBe(true);
+    expect(
+      res.warnings.some((w) =>
+        /Socket-count discrepancy on Boots:.*2 socket\(s\).*2 other rune\(s\).*Uhtred's Sidereus.*requires 3 total sockets/i.test(w),
+      ),
+    ).toBe(true);
+
+    // Also verify Grasping Mail's "Can roll Ring Modifiers" does NOT false-positive as a socket-bound rune,
+    // while explicit Rune: entries like Legacy of Greymake / Raven-Touched Shard / Cadigan's Epiphany / of Aldur DO warn.
+    const graspingMail = [
+      "Rarity: RARE",
+      "Grasp Shell",
+      "Grasping Mail",
+      "Sockets: S S",
+      "Implicits: 1",
+      "Can roll Ring Modifiers",
+      "+80 to maximum Life",
+    ].join("\n");
+    const legacyHelm = [
+      "Rarity: RARE",
+      "Iron Crown",
+      "Greathelm",
+      "Sockets: S",
+      "Rune: Legacy of Greymake",
+      "Implicits: 0",
+    ].join("\n");
+    const mailRes = await runWhatIf(
+      encodeXmlToPobCode(xml),
+      [
+        { type: "equip_item", slot: "Body Armour", item_text: graspingMail },
+        { type: "equip_item", slot: "Helmet", item_text: legacyHelm },
+      ],
+      { env },
+    );
+    expect(mailRes.warnings.some((w) => /Body Armour/.test(w) && /Socket-bound/i.test(w))).toBe(false);
+    expect(mailRes.warnings.some((w) => /Socket-bound rune on Helmet \(Legacy of Greymake\)/i.test(w))).toBe(true);
+  });
+
+  it("sets bonded_active=false and strips Bonded: lines on non-Shaman builds while keeping them on Shaman", async () => {
+    const mkXml = (className: string, ascendancy: string) => `<PathOfBuilding2>
+      <Build className="${className}" ascendClassName="${ascendancy}" level="92" mainSocketGroup="1"/>
+      <Tree activeSpec="1"><Spec classId="4" ascendClassId="1" treeVersion="1_0" nodes="28492"/></Tree>
+      <Skills>
+        <Skill enabled="true"><Gem nameSpec="Eviscerate" level="20" enabled="true"/></Skill>
+      </Skills>
+      <Items activeItemSet="1"><ItemSet id="1"/></Items>
+    </PathOfBuilding2>`;
+    const snap = { stats: { CombinedDPS: 900_000, TotalEHP: 35_000 }, skills: [] };
+    server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              before: snap,
+              after: snap,
+              warnings: ["Bonded: +20% increased Armour Break applied"],
+            },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const bootsWithBonded = [
+      "Rarity: RARE",
+      "Storm Treads",
+      "Secutor Greaves",
+      "Sockets: S",
+      "Rune: Soul Core of Tacati",
+      "Implicits: 2",
+      "{enchant}{rune}+12% to Chaos Resistance",
+      "{enchant}{rune}Bonded: +20% to Chaos Resistance",
+      "35% increased Movement Speed",
+    ].join("\n");
+
+    const masterRes = await runWhatIf(
+      encodeXmlToPobCode(mkXml("Duelist", "Master at Arms")),
+      [{ type: "equip_item", slot: "Boots", item_text: bootsWithBonded }],
+      { env },
+    );
+    expect(masterRes.bonded_active).toBe(false);
+    const echoed = (masterRes.changes_applied[0] as { item_text?: string }).item_text ?? "";
+    expect(echoed).not.toMatch(/Bonded:/i);
+    expect(echoed).toContain("Implicits: 1");
+    expect(masterRes.warnings.some((w) => /Bonded:/i.test(w))).toBe(false);
+
+    const shamanRes = await runWhatIf(
+      encodeXmlToPobCode(mkXml("Druid", "Shaman")),
+      [{ type: "equip_item", slot: "Boots", item_text: bootsWithBonded }],
+      { env },
+    );
+    expect(shamanRes.bonded_active).toBe(true);
+    const shamanEchoed = (shamanRes.changes_applied[0] as { item_text?: string }).item_text ?? "";
+    expect(shamanEchoed).toMatch(/Bonded:/i);
+  });
+
+  it("warns when a gem add/swap fails to match/load in post-simulation output and surfaces note on 9-group warning", async () => {
+    const baseXml = `<PathOfBuilding2>
+      <Build className="Witch" ascendClassName="Infernalist" level="90" mainSocketGroup="1"/>
+      <Tree activeSpec="1"><Spec classId="5" ascendClassId="1" treeVersion="1_0" nodes="28492"/></Tree>
+      <Skills>
+        <Skill enabled="true"><Gem nameSpec="Comet" level="20" enabled="true"/></Skill>
+        <Skill enabled="true" source="Item:1:Rare Sceptre"><Gem nameSpec="Skeletal Warrior" level="18" enabled="true"/></Skill>
+        <Skill enabled="true"><Gem nameSpec="Cast on Critical" level="20" enabled="true"/></Skill>
+      </Skills>
+      <Items activeItemSet="1"><ItemSet id="1"/></Items>
+    </PathOfBuilding2>`;
+    const seenArgs: Array<{ exportXml?: boolean }> = [];
+    server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { args?: { exportXml?: boolean } };
+        seenArgs.push(parsed.args ?? {});
+        const snap = {
+          stats: { CombinedDPS: 500_000, TotalEHP: 30_000 },
+          skills: [{ index: 1, label: "Comet", skill: "Comet", main: true, CombinedDPS: 500_000 }],
+        };
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: {
+              before: snap,
+              after: snap,
+              // Simulate engine silently dropping the malformed gemId from exported XML
+              xml: baseXml,
+              warnings: ["Build uses 10 active skill slots (9 base skill slot cap exceeded)."],
+            },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const env = { POB_ENGINE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
+
+    const res = await runWhatIf(
+      encodeXmlToPobCode(baseXml),
+      [{ type: "gem", action: "add", group: 1, gem: "Metadata/Items/Gems/SupportGemFake" }],
+      { env },
+    );
+
+    expect(seenArgs[0]?.exportXml).toBe(true);
+    expect("export_code" in res).toBe(false);
+    expect(res.warnings.some((w) => /internal gemId path/i.test(w))).toBe(true);
+    expect(res.warnings.some((w) => /did not appear in post-simulation skill groups/i.test(w))).toBe(true);
+    expect(res.warnings.some((w) => /Item-granted skills.*do not consume the 9 base gem skill slots/i.test(w))).toBe(true);
   });
 });

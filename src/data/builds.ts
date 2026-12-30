@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
+import { writeFileAtomicSync } from "../fs/atomicWrite.js";
+import { resolveDataPath } from "../paths.js";
 import { getUserDataDir } from "./pools.js";
 
 export type IndexedBuildSource =
@@ -82,10 +83,8 @@ let cachedDefaultBuildsFile: string | null | undefined = undefined;
 const customBuildsCache = new Map<string, IndexedBuildEntry[]>();
 
 function defaultBundledDataDir(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    resolve(here, "../../data"),
-    resolve(here, "../../../data"),
+    resolveDataPath(),
     resolve(process.cwd(), "data"),
     resolve(process.cwd(), "packages/exile-mcp/data"),
   ];
@@ -164,10 +163,10 @@ export function saveCustomIndexedBuild(
   } else {
     existing.push(entry);
   }
-  mkdirSync(dirname(customPath), { recursive: true });
-  const tmp = `${customPath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, `${JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), builds: existing }, null, 2)}\n`, "utf8");
-  renameSync(tmp, customPath);
+  writeFileAtomicSync(
+    customPath,
+    `${JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), builds: existing }, null, 2)}\n`,
+  );
   customBuildsCache.delete(customPath);
   clearBundledBuildsCache();
   return { saved: true, updated, customPath, totalCustomBuilds: existing.length, entry };
@@ -183,10 +182,10 @@ export function removeCustomIndexedBuild(
   const idx = existing.findIndex((b) => b.id.toLowerCase() === q || b.title.toLowerCase() === q);
   if (idx < 0) return { removed: false, customPath };
   const [removed] = existing.splice(idx, 1);
-  mkdirSync(dirname(customPath), { recursive: true });
-  const tmp = `${customPath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, `${JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), builds: existing }, null, 2)}\n`, "utf8");
-  renameSync(tmp, customPath);
+  writeFileAtomicSync(
+    customPath,
+    `${JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), builds: existing }, null, 2)}\n`,
+  );
   customBuildsCache.delete(customPath);
   clearBundledBuildsCache();
   return { removed: true, removedTitle: removed?.title, customPath };

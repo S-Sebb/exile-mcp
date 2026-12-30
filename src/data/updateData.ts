@@ -3,14 +3,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { renameSyncWithRetry, writeFileAtomicSync } from "../fs/atomicWrite.js";
+import { resolveDataPath } from "../paths.js";
+import { makeTempPath, renameSyncWithRetry, safeUnlinkSync, writeFileAtomicSync } from "../fs/atomicWrite.js";
 import { fetchPoe2ScoutPrices } from "../meta/fetchers.js";
 import { DEFAULT_POE2_LEAGUE } from "../trade/url.js";
 import { closeGamedataDb, getUserCacheGamedataDbPath } from "./gamedataDb.js";
@@ -109,7 +108,7 @@ interface ModPoolsFileShape {
 function resolveDefaultDataDir(explicitDir?: string): string {
   if (explicitDir?.trim()) return resolve(explicitDir.trim());
   const candidates = [
-    fileURLToPath(new URL("../../data", import.meta.url)),
+    resolveDataPath(),
     resolve(process.cwd(), "data"),
     resolve(process.cwd(), "packages/exile-mcp/data"),
   ];
@@ -160,8 +159,8 @@ function buildDatabaseAtomic(opts: {
   const modPoolFiles = findMatchingDataFiles(opts.dataDir, "mod-pools");
 
   mkdirSync(dirname(opts.outPath), { recursive: true });
-  const tmpPath = `${opts.outPath}.tmp.${process.pid}.${Date.now()}`;
-  if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+  const tmpPath = makeTempPath(opts.outPath);
+  safeUnlinkSync(tmpPath);
 
   const counts: Record<string, number> = {
     gem: 0,
@@ -450,7 +449,7 @@ function buildDatabaseAtomic(opts: {
     } catch {
       // ignore
     }
-    if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+    safeUnlinkSync(tmpPath);
     throw err;
   }
 }

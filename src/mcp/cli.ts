@@ -5,6 +5,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { resolveDataPath } from "../paths.js";
 import type { CurrencyPairQuote } from "../economy/arbitrage.js";
 import type { LeaguePricingStage } from "../economy/pricing.js";
 import type { ProfitCraftResaleOverride } from "../economy/profitCraft.js";
@@ -1000,7 +1001,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ? await checkForUpdate({ currentVersion: EXILE_MCP_VERSION })
       : readCachedUpdateCheck({ currentVersion: EXILE_MCP_VERSION });
     const pobStatus = await engineStatus(undefined, undefined, { probe: true });
-    const bundledPobScripts = existsSync(fileURLToPath(new URL("../../data/pob-engine/engine.lua", import.meta.url)));
+    const bundledPobScripts = existsSync(resolveDataPath("pob-engine", "engine.lua"));
     const pobEngine = {
       ...pobStatus,
       bundledScripts: bundledPobScripts,
@@ -1808,6 +1809,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       );
       printOutput(out, asJson, [
         `Trade2 Search (${out.league}, ${out.total} total, sort=${out.sort}): ${out.trade_url}`,
+        ...(out.freshness_note ? [`Freshness: ${out.freshness_note}`] : []),
         ...out.items.map((it) => {
           const title = it.name && it.name !== it.baseType ? `${it.name} (${it.baseType})` : it.baseType || it.name;
           return `  - ${it.price?.formatted ?? "unpriced"} | ${title} | ilvl ${it.ilvl ?? "?"} | ${it.account ?? "unknown"}`;
@@ -2038,6 +2040,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         `${out.item.name || out.item.baseType} (${out.resolvedPool ?? out.item.itemClass ?? "unknown"}) [${out.pricingMethod}, ${out.confidence} confidence]`,
         estimateLine,
         `Suggested list: ${out.recommendedStartPrice}`,
+        ...(out.freshness_note ? [`Freshness: ${out.freshness_note}`] : []),
         `Trade2 comp check: ${out.tradeSearchUrl}`,
       ]);
       return 0;

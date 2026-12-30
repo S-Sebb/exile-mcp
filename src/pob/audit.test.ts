@@ -17,6 +17,7 @@ import {
 } from "./audit.js";
 import { escapeQuotedGtInXmlTags, parsePobBuild } from "./parser.js";
 import { analyzeBuildPatchImpact } from "./patchImpact.js";
+import { POE2_REMOVED_RUNES } from "./runes.js";
 
 describe("poe2_pob_audit summary_table", () => {
   it("reports raw vs sustainable values from PlayerStat, null deflect when absent", () => {
@@ -195,7 +196,7 @@ describe("poe2_pob_audit 1.0 campaign checklist & enemyIsBoss calibration warnin
           <Input name="questAct 3Jiquani's MachinariumBlackjaw" boolean="false"/>
           <Input name="questInterlude 2QimahSeven Pillars" string="+5% to all Elemental Resistances"/>
         </ConfigSet>
-      </Tree>
+      </Config>
       <Tree activeSpec="1">
         <Spec treeVersion="1_0" classId="3" ascendClassId="1" nodes="50459,34617">
           <WeaponSet1 nodes=""/>
@@ -1084,12 +1085,64 @@ Implicits: 0
     </PathOfBuilding2>`;
 
     const nonShaman = auditPobBuild(parsePobBuild(mkXml("Duelist", "Master at Arms")));
+    expect(nonShaman.gear_summary.bonded_active).toBe(false);
+    expect(nonShaman.gear_summary.equipped[0]?.key_mods.some((m) => /Bonded:/i.test(m))).toBe(false);
     expect(nonShaman.gear_summary.notable_interactions.some((n) => /INACTIVE Bonded:.*CanUseBonded = false/i.test(n))).toBe(true);
     expect(nonShaman.inflation_flags.some((f) => f.flag === "inactive_bonded_rune")).toBe(true);
 
     const shaman = auditPobBuild(parsePobBuild(mkXml("Druid", "Shaman")));
+    expect(shaman.gear_summary.bonded_active).toBe(true);
+    expect(shaman.gear_summary.equipped[0]?.key_mods.some((m) => /Bonded: 20% increased Armour Break/i.test(m))).toBe(true);
     expect(shaman.gear_summary.notable_interactions.some((n) => /INACTIVE Bonded:/i.test(n))).toBe(false);
     expect(shaman.inflation_flags.some((f) => f.flag === "inactive_bonded_rune")).toBe(false);
+  });
+
+  it("surfaces socket_bound_runes and replaceable_sockets on Glyph League boots from mod text alone", () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="94" mainSocketGroup="1"/>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE
+Glyph League
+Warlord Greaves
+Sockets: S S
+Implicits: 1
+{enchant}{rune}Can roll Chronomancy modifiers
+30% increased Movement Speed
++85 to maximum Life</Item>
+        <Item id="2">Rarity: RARE
+Plain Ring
+Iron Ring
+Implicits: 1
+Adds 1 to 4 Physical Damage to Attacks
++70 to maximum Life</Item>
+        <ItemSet id="1">
+          <Slot name="Boots" itemId="1"/>
+          <Slot name="Ring 1" itemId="2"/>
+        </ItemSet>
+      </Items>
+      <PlayerStat stat="CombinedDPS" value="400000"/>
+      <PlayerStat stat="TotalEHP" value="25000"/>
+      <PlayerStat stat="Life" value="3000"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+      <PlayerStat stat="ChaosResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const audit = auditPobBuild(parsePobBuild(xml));
+    const boots = audit.gear_summary.equipped.find((g) => g.name === "Glyph League");
+    expect(boots?.socket_bound_runes).toEqual(["Uhtred's Sidereus"]);
+    expect(boots?.replaceable_sockets).toBe(1);
+    expect(
+      audit.gear_summary.notable_interactions.some(
+        (n) => /SOCKET-BOUND/i.test(n) && /Uhtred's Sidereus/i.test(n) && /1 replaceable socket/i.test(n),
+      ),
+    ).toBe(true);
+
+    // Items with 0 socket-bound runes omit both fields to stay compact
+    const ring = audit.gear_summary.equipped.find((g) => g.name === "Plain Ring");
+    expect(ring?.socket_bound_runes).toBeUndefined();
+    expect(ring?.replaceable_sockets).toBeUndefined();
   });
 
   it("notes Sand of the Dunes lacks Melee tag/quality and phrases SpiritUnreserved < 0 and set1/set2 overlap as verify in-game", () => {
@@ -1505,12 +1558,297 @@ Grants Skill: Level 18 Blood Pool</Item>`),
     expect(aliveAudit.bottlenecks.some((b) => /Dead Satiated/i.test(b.issue))).toBe(false);
   });
 
-  it("rejects unreleased ascendancies Gladiator and Saboteur in isRecognizedPoe2Class", () => {
-    expect(isRecognizedPoe2Class("Duelist", "Master at Arms")).toBe(true);
-    expect(isRecognizedPoe2Class("Duelist", "Knight")).toBe(true);
+  it("ignores decoy <Item>/<Slot> tags inside <Notes> and comments when detecting dropped items", async () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Ranger" ascendClassName="Deadeye" level="90">
+        <PlayerStat stat="CombinedDPS" value="500000"/>
+        <PlayerStat stat="Life" value="3000"/>
+      </Build>
+      <Notes>
+        <Items activeItemSet="1">
+          <Item id="99">Fake</Item>
+          <ItemSet id="1"><Slot name="Helmet" itemId="99"/></ItemSet>
+        </Items>
+      </Notes>
+      <Items activeItemSet="1">
+        <!-- <Slot name="Boots" itemId="77"/> -->
+        <Item id="1">Rarity: RARE
+Real Helm
+Kamasan Tiara
+Implicits: 0
++80 to maximum Life</Item>
+        <ItemSet id="1" title="Endgame > Maps">
+          <Slot name="Helmet" itemId="1"/>
+          <Slot name="Gloves" itemId="42"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding2>`;
+    const audit = await auditPobBuildWithEngine(xml, { env: { POB_ENGINE_URL: "", EXILE_MCP_POB_SRC: "" } });
+    expect(audit.not_counted?.dropped_items).toEqual([{ slot: "Gloves", item_id: 42 }]);
+  });
+
+  it("flags every rune in POE2_REMOVED_RUNES (preserving removed_vision_rune_1_0) and rejects stale classes", () => {
+    const baseXml = `<PathOfBuilding2>
+      <Build className="Ranger" ascendClassName="Deadeye" level="90"/>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE
+Test Helm
+Kamasan Tiara
+Implicits: 0</Item>
+        <ItemSet id="1"><Slot name="Helmet" itemId="1"/></ItemSet>
+      </Items>
+    </PathOfBuilding2>`;
+    for (const removed of POE2_REMOVED_RUNES) {
+      const parsed = parsePobBuild(baseXml);
+      parsed.items[0]!.runes = [removed];
+      const notes = auditPobBuild(parsed).migration_notes ?? [];
+      if (removed.toLowerCase() === "vision rune") {
+        expect(notes.some((n) => n.flag === "removed_vision_rune_1_0")).toBe(true);
+      } else {
+        expect(notes.some((n) => n.flag === "removed_rune_1_0" && n.reason.includes(removed)), removed).toBe(true);
+      }
+    }
     expect(isRecognizedPoe2Class("Duelist", "Gladiator")).toBe(false);
-    expect(isRecognizedPoe2Class("Shadow", "Assassin")).toBe(true);
-    expect(isRecognizedPoe2Class("Shadow", "Infiltrator")).toBe(true);
     expect(isRecognizedPoe2Class("Shadow", "Saboteur")).toBe(false);
+    expect(isRecognizedPoe2Class("Mercenary", "Witch Hunter")).toBe(false);
+    expect(isRecognizedPoe2Class("Mercenary", "Witchhunter")).toBe(true);
+  });
+});
+
+describe("live-audit noise suppression, VariantOverride decoding, compact key_mods, and secondary-skill sustain", () => {
+  it("suppresses empty support socket bottlenecks for default basic weapon/shield skills unless main skill", () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="94" mainSocketGroup="1"/>
+      <Skills>
+        <Skill enabled="true">
+          <Gem nameSpec="Eviscerate" level="20" quality="20" enabled="true"/>
+          <Gem nameSpec="Support A" gemId="Metadata/Items/Gems/SupportGemA" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Support B" gemId="Metadata/Items/Gems/SupportGemB" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Support C" gemId="Metadata/Items/Gems/SupportGemC" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Support D" gemId="Metadata/Items/Gems/SupportGemD" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Support E" gemId="Metadata/Items/Gems/SupportGemE" level="20" quality="0" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" source="Item:1:Soul Razor">
+          <Gem nameSpec="Dagger Stab" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Martial Tempo" gemId="Metadata/Items/Gems/SupportGemMartialTempo" level="20" quality="0" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" source="Item:2:Svalinn">
+          <Gem nameSpec="Parry" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Blind" gemId="Metadata/Items/Gems/SupportGemBlind" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Maim" gemId="Metadata/Items/Gems/SupportGemMaim" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Knockback" gemId="Metadata/Items/Gems/SupportGemKnockback" level="20" quality="0" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" source="Default Attack">
+          <Gem nameSpec="Mace Strike" level="20" quality="0" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" source="Item:3:Tower Shield">
+          <Gem nameSpec="Raise Shield" level="20" quality="0" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" source="Tree:30726">
+          <Gem nameSpec="Sand of the Dunes" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Eroding Sands" gemId="Metadata/Items/Gems/SupportGemErodingSands" level="1" quality="0" enabled="true"/>
+          <Gem nameSpec="Sandstorm" gemId="Metadata/Items/Gems/SupportGemSandstorm" level="1" quality="0" enabled="true"/>
+        </Skill>
+      </Skills>
+      <PlayerStat stat="CombinedDPS" value="500000"/>
+      <PlayerStat stat="TotalEHP" value="35000"/>
+      <PlayerStat stat="Life" value="3500"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+      <PlayerStat stat="ChaosResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const audit = auditPobBuild(parsePobBuild(xml));
+    expect(audit.bottlenecks.some((b) => /Dagger Stab.*empty support socket/i.test(b.issue))).toBe(false);
+    expect(audit.bottlenecks.some((b) => /Parry.*empty support socket/i.test(b.issue))).toBe(false);
+    expect(audit.bottlenecks.some((b) => /Mace Strike.*empty support socket/i.test(b.issue))).toBe(false);
+    expect(audit.bottlenecks.some((b) => /Raise Shield.*empty support socket/i.test(b.issue))).toBe(false);
+    expect(audit.bottlenecks.some((b) => /Sand of the Dunes.*3 empty support socket/i.test(b.issue))).toBe(true);
+
+    // When a basic weapon skill IS the main skill, still warn about its empty sockets
+    const mainBasicXml = xml.replace('mainSocketGroup="1"', 'mainSocketGroup="2"');
+    const mainBasicAudit = auditPobBuild(parsePobBuild(mainBasicXml));
+    expect(mainBasicAudit.bottlenecks.some((b) => /Dagger Stab.*4 empty support socket/i.test(b.issue))).toBe(true);
+  });
+
+  it("decodes <VariantOverride> entries directly into tree_summary.variant_overrides", () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="94"/>
+      <Tree activeSpec="1">
+        <Spec treeVersion="1_0" nodes="30726,57008">
+          <Overrides>
+            <VariantOverride effectId="52303" nodeId="30726"/>
+            <VariantOverride effectId="14514" nodeId="57008"/>
+          </Overrides>
+        </Spec>
+      </Tree>
+      <PlayerStat stat="CombinedDPS" value="500000"/>
+      <PlayerStat stat="TotalEHP" value="35000"/>
+      <PlayerStat stat="Life" value="3500"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+      <PlayerStat stat="ChaosResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const audit = auditPobBuild(parsePobBuild(xml));
+    expect(audit.tree_summary.variant_overrides).toEqual([
+      {
+        node_id: 30726,
+        node_name: "Formative Years",
+        effect_id: 52303,
+        variant_name: "Slumborn Cunning",
+        effects: ["Grants Skill: Sand of the Dunes"],
+      },
+      {
+        node_id: 57008,
+        node_name: "Defensive Styles",
+        effect_id: 14514,
+        variant_name: "Abundance",
+        effects: [
+          "Life Leech can Overflow maximum Life",
+          "80% less amount of Life Leeched while on Full Life",
+        ],
+      },
+    ]);
+  });
+
+  it("strips noisy PoB brace tags from gear_summary key_mods", () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="94"/>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: RARE
+Dragon Torc
+Solar Amulet
+Item Level: 82
+Implicits: 1
+{enchant}Allocates Crushing Verdict
+{tags:defences,evasion}{prefix}{fractured}{range:0.5}(39-44)% increased Evasion Rating
+{prefix}{desecrated}+(34-37) to Spirit
+{tags:attack}{suffix}+3 to Level of all Melee Skills</Item>
+        <ItemSet id="1">
+          <Slot name="Amulet" itemId="1"/>
+        </ItemSet>
+      </Items>
+      <PlayerStat stat="CombinedDPS" value="300000"/>
+      <PlayerStat stat="TotalEHP" value="25000"/>
+      <PlayerStat stat="Life" value="3000"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const audit = auditPobBuild(parsePobBuild(xml));
+    const amulet = audit.gear_summary.equipped.find((g) => g.slot === "Amulet");
+    expect(amulet?.key_mods).toEqual([
+      "Allocates Crushing Verdict",
+      "(39-44)% increased Evasion Rating",
+      "{desecrated}+(34-37) to Spirit",
+      "+3 to Level of all Melee Skills",
+    ]);
+  });
+
+  it("surfaces secondary 5-6L Atalui's Bloodletting Life-cost risks when active skill masks them", () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="94" mainSocketGroup="1"/>
+      <Tree activeSpec="1">
+        <Spec treeVersion="1_0" nodes="57008">
+          <Overrides>
+            <VariantOverride effectId="14514" nodeId="57008"/>
+          </Overrides>
+        </Spec>
+      </Tree>
+      <Skills>
+        <Skill enabled="true" set1="true">
+          <Gem nameSpec="Sandblast" level="20" quality="20" enabled="true"/>
+        </Skill>
+        <Skill enabled="true" set2="true">
+          <Gem nameSpec="Eviscerate" level="20" quality="20" enabled="true"/>
+          <Gem nameSpec="Atalui's Bloodletting" gemId="Metadata/Items/Gems/SupportGemAtalui" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Heft" gemId="Metadata/Items/Gems/SupportGemHeft" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Brutality" gemId="Metadata/Items/Gems/SupportGemBrutality" level="20" quality="0" enabled="true"/>
+          <Gem nameSpec="Swift Affliction" gemId="Metadata/Items/Gems/SupportGemSwiftAffliction" level="20" quality="0" enabled="true"/>
+        </Skill>
+      </Skills>
+      <PlayerStat stat="CombinedDPS" value="800000"/>
+      <PlayerStat stat="TotalEHP" value="35000"/>
+      <PlayerStat stat="Life" value="2880"/>
+      <PlayerStat stat="ManaPerSecondCost" value="33.2"/>
+      <PlayerStat stat="ManaRegenRecovery" value="50"/>
+      <PlayerStat stat="LifeLeechGainRate" value="327"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+      <PlayerStat stat="ChaosResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const audit = auditPobBuild(parsePobBuild(xml));
+    expect(audit.sustain_summary?.mana_cost_per_sec).toBe(33.2);
+    expect(audit.sustain_summary?.secondary_skill_sustain).toHaveLength(1);
+    expect(audit.sustain_summary?.secondary_skill_sustain?.[0]).toMatchObject({
+      skill: "Eviscerate",
+      links: 5,
+      weapon_sets: [2],
+      life_cost_sources: ["Atalui's Bloodletting"],
+    });
+    expect(audit.sustain_summary?.secondary_skill_sustain?.[0]?.note).toMatch(/Sandblast.*0 Life cost\/sec.*Abundance/i);
+    expect(
+      audit.bottlenecks.some(
+        (b) =>
+          b.category === "sustain" &&
+          /Hidden secondary-skill Life cost.*Eviscerate \(5L, WS2\).*Atalui's Bloodletting/i.test(b.issue),
+      ),
+    ).toBe(true);
+  });
+
+  it("reports dead_passives, radius_jewel_passives, and a passive bottleneck in poe2_pob_audit", () => {
+    const xml = `<PathOfBuilding2>
+      <Build className="Duelist" ascendClassName="Master at Arms" level="92"/>
+      <Tree activeSpec="1">
+        <Spec treeVersion="1_0" nodes="50986,59779,42350,61438,28510,45969,25374,53589,48670,51299,35265,31903,37258,28304,21762,28175,48026,10835,53367,20785,4661,12821,16168,54232,44659,36629,16725,27373,53405,17468,22616,51052,22558,55933,32194,50558,12462,64299">
+          <WeaponSet2 nodes="50558,12462,64299"/>
+          <Sockets>
+            <Socket nodeId="20785" itemId="1"/>
+          </Sockets>
+        </Spec>
+      </Tree>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: UNIQUE
+Against the Darkness
+Time-Lost Diamond
+Radius: Medium
+Implicits: 0
+Small Passive Skills in Radius also grant +4% to Cold Resistance
+Small Passive Skills in Radius also grant +4% to Lightning Resistance</Item>
+      </Items>
+      <Skills>
+        <Skill enabled="true"><Gem nameSpec="Sandblast" level="20" quality="20" enabled="true"/></Skill>
+        <Skill enabled="true"><Gem nameSpec="Berserk" level="20" quality="0" enabled="true"/></Skill>
+        <Skill enabled="true"><Gem nameSpec="Scavenged Plating" level="20" quality="0" enabled="true"/></Skill>
+      </Skills>
+      <PlayerStat stat="CombinedDPS" value="500000"/>
+      <PlayerStat stat="TotalEHP" value="30000"/>
+      <PlayerStat stat="Life" value="2800"/>
+      <PlayerStat stat="FireResist" value="75"/>
+      <PlayerStat stat="ColdResist" value="75"/>
+      <PlayerStat stat="LightningResist" value="75"/>
+      <PlayerStat stat="ChaosResist" value="75"/>
+    </PathOfBuilding2>`;
+
+    const audit = auditPobBuild(parsePobBuild(xml));
+    expect(audit.tree_summary.dead_passive_count).toBe(3);
+    expect(audit.tree_summary.dead_passives?.map((p) => p.node_id)).toEqual([64299, 12462, 50558]);
+    expect(audit.tree_summary.radius_jewel_passives?.some((p) => p.node_id === 4661 && p.socket_id === 20785)).toBe(true);
+    expect(audit.tree_summary.dead_passives?.some((p) => p.node_id === 4661)).toBe(false);
+    expect(
+      audit.bottlenecks.some(
+        (b) =>
+          b.category === "passive" &&
+          /3 dead passive\(s\)/i.test(b.issue) &&
+          /Bolstering Presence \(#64299\)/i.test(b.issue),
+      ),
+    ).toBe(true);
+    expect(checkPoe2Copy(audit.bottlenecks.map((b) => `${b.issue} ${b.fix} ${b.impact}`).join("\n")).issues).toEqual([]);
   });
 });

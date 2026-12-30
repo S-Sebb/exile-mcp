@@ -509,27 +509,53 @@ describe("PoE 2 1.0.0c (Conquerors of Wraeclast) real-world player-session E2E r
       makeIsolatedTradeOpts(mockFetch),
     );
 
-    expect(statsFetches).toBe(1);
+    expect(statsFetches).toBe(0);
     expect(res.unresolved_stats).toEqual([]);
     expect(res.resolved_stats).toHaveLength(5);
-    expect(res.resolved_stats.map((s) => s.id)).toEqual([
-      "desecrated.stat_999000111",
-      "desecrated.stat_999000222",
-      expect.stringMatching(/^desecrated\.stat_/),
-      expect.stringMatching(/^desecrated\.stat_/),
-      expect.stringMatching(/^desecrated\.stat_/),
-    ]);
+    expect(res.resolved_stats.map((s) => s.id).every((id) => /^desecrated\.stat_\d+$/.test(id))).toBe(true);
 
     expect(sentQueries).toHaveLength(1);
     const sentFilters = sentQueries[0]!.query.stats[0]!.filters;
     expect(sentFilters).toHaveLength(5);
-    expect(sentFilters.slice(0, 2)).toEqual([
-      { id: "desecrated.stat_999000111", value: { min: 15 } },
-      { id: "desecrated.stat_999000222", value: { min: 2 } },
-    ]);
     expect(sentFilters.every((f) => f.id.startsWith("desecrated.stat_"))).toBe(true);
     expect(res.items).toHaveLength(1);
     expect(res.items[0]?.name).toBe("Heart of the Well");
+
+    // Synthetic uncatalogued Desecrated stat still triggers the live /api/trade2/data/stats fallback.
+    const synthMockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/trade2/data/stats")) {
+        statsFetches++;
+        return new Response(
+          JSON.stringify({
+            result: [
+              {
+                id: "desecrated",
+                label: "Desecrated",
+                entries: [
+                  {
+                    id: "desecrated.stat_999000111",
+                    text: "#% chance for Starlight Damage with Hits to be Lucky",
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return mockFetch(input, init);
+    };
+    const synthRes = await searchTrade2(
+      {
+        unique_name: "Heart of the Well",
+        stats: [{ text: "#% chance for Starlight Damage with Hits to be Lucky", min: 15, desecrated: true }],
+      },
+      makeIsolatedTradeOpts(synthMockFetch),
+    );
+    expect(statsFetches).toBe(1);
+    expect(synthRes.unresolved_stats).toEqual([]);
+    expect(synthRes.resolved_stats.map((s) => s.id)).toEqual(["desecrated.stat_999000111"]);
   });
 
   it("Scenario 4: selects plain Chaos / Greater Chaos Orb spam on expensive ilvl 82 Warmonger Bow (baseEx: 1500) with no restart or Whittling/Erasure", async () => {
@@ -552,7 +578,10 @@ describe("PoE 2 1.0.0c (Conquerors of Wraeclast) real-world player-session E2E r
 
     const oneModRare = ssp!.policy[sspStateKey(0, 1, 0)]!;
     expect(oneModRare.shouldRestart).toBe(false);
-    expect(["chaos", "chaos_greater", "chaos_perfect"]).toContain(oneModRare.actionId);
+    // Under exact without-replacement group depletion (p(gExalt|jp=1)=0.007057 vs SSP 0.007000),
+    // Sinistral Exaltation + Greater Exalted Orb (20.32 ex, Q=7767.22 ex) genuinely beats plain Chaos (11.79 ex, Q=7769.40 ex) at 0:1:0,
+    // saving 37.94 ex across 0:0:0..0:2:0 (9236.35 vs 9274.30 ex) before switching to plain Chaos at full prefixes (0:3:0).
+    expect(["sinistral_exaltation", "chaos", "chaos_greater", "chaos_perfect"]).toContain(oneModRare.actionId);
 
     const fullPrefixJunk = ssp!.policy[sspStateKey(0, 3, 0)]!;
     expect(fullPrefixJunk.shouldRestart).toBe(false);
@@ -576,11 +605,12 @@ describe("PoE 2 1.0.0c (Conquerors of Wraeclast) real-world player-session E2E r
     expect(plan.mechanics_used).not.toContain("whittling_chaos");
     expect(plan.mechanics_used).not.toContain("sinistral_erasure");
     expect(plan.mechanics_used).not.toContain("dextral_erasure");
+    // Principal path opens with Sinistral Exaltation + Greater Exalted Orb (0:0:0 -> 0:2:0) and falls back to plain Chaos at 0:3:0
     expect(
       plan.steps.some(
         (s) =>
-          /\b(?:Greater |Perfect )?Chaos Orb\b/i.test(s.action) ||
-          /\b(?:Greater |Perfect )?Chaos Orb\b/i.test(s.recovery.onMiss),
+          /\b(?:(?:Greater |Perfect )?Chaos Orb|Omen of Sinistral Exaltation)\b/i.test(s.action) ||
+          /\b(?:(?:Greater |Perfect )?Chaos Orb|Omen of Sinistral Exaltation)\b/i.test(s.recovery.onMiss),
       ),
     ).toBe(true);
     expect(

@@ -1,17 +1,22 @@
 import { createHash } from "node:crypto";
 import { importBuild } from "../character/import.js";
 import { loadBasesPack10, loadQuestsPack10 } from "../data/gamedata.js";
+import { POE2_CLASSES_AND_ASCENDANCIES } from "../data/metaEntities.js";
 import { lruGet, lruSet } from "../net/httpLimits.js";
 import { EngineError, NoEngineError, pobSetupCommand, resolveEngine, runOp } from "./engine.js";
 import {
   computeSkillSlotCapacity,
   decodePobCodeToXml,
   extractBuildDps,
+  findAllXmlElements,
+  findXmlElement,
+  getXmlAttr,
+  getXmlChildren,
   isUnsetRing,
   parsePobBuild,
+  parsePobXml,
   pickPositiveStat,
   pickStat,
-  xmlAttr,
   type ParsedPobBuild,
   type PobDamageBreakdown,
   type PobItemSlot,
@@ -19,7 +24,6 @@ import {
 } from "./parser.js";
 import { isBurstOrNonAsScalingSkill } from "./jewels.js";
 import {
-  canUseBondedRunes,
   classifyDamageCadence,
   computeSlotConstraints,
   detectBuildInteractions,
@@ -36,10 +40,20 @@ import {
   getJewelSocketLandmarkMap,
   type RadiusJewelAuditHint,
 } from "./jewelRadius.js";
-import { isSocketBoundRune } from "./runes.js";
+import {
+  detectSocketBoundRunesOnItem,
+  isBondedActiveForBuild,
+  isBondedModLine,
+  isRemovedRune,
+} from "./runes.js";
 import { computeBuildItemRarity, type BuildItemRarityResult } from "./rarity.js";
 import { extractEquippedMechanicFacts, type MechanicFactCard } from "./mechanicFacts.js";
-import { analyzePobTree, lookupTreeNode } from "./tree.js";
+import { analyzePobTree, decodeVariantOverrides, lookupTreeNode } from "./tree.js";
+import {
+  analyzeDeadPassives,
+  type DeadPassiveEntry,
+  type RadiusJewelPassiveEntry,
+} from "./deadPassives.js";
 
 export interface PobAuditGearEntry {
   slot: string;
@@ -51,6 +65,7 @@ export interface PobAuditGearEntry {
   is_swap: boolean;
   runes?: string[];
   socket_bound_runes?: string[];
+  replaceable_sockets?: number;
   key_mods: string[];
 }
 
@@ -156,6 +171,7 @@ export interface PobAuditResult {
   };
   gear_summary: {
     active_weapon_set: 1 | 2 | 3;
+    bonded_active: boolean;
     equipped: PobAuditGearEntry[];
     empty_main_slots: string[];
     weapon_swap_items: Array<{ slot: string; name: string; base: string; rarity: string }>;
@@ -179,6 +195,16 @@ export interface PobAuditResult {
     }>;
     empty_jewel_sockets: number;
     unknown_node_count: number;
+    dead_passives?: DeadPassiveEntry[];
+    dead_passive_count?: number;
+    radius_jewel_passives?: RadiusJewelPassiveEntry[];
+    variant_overrides?: Array<{
+      node_id: number;
+      node_name: string;
+      effect_id: number;
+      variant_name?: string;
+      effects?: string[];
+    }>;
     visual_hint?: string;
   };
   sustain_summary?: {
@@ -188,6 +214,13 @@ export interface PobAuditResult {
     mana_cost_per_sec?: number;
     mana_regen_rate?: number;
     mana_leech_rate?: number;
+    secondary_skill_sustain?: Array<{
+      skill: string;
+      links: number;
+      weapon_sets?: Array<1 | 2 | 3>;
+      life_cost_sources: string[];
+      note: string;
+    }>;
   };
   inflation_flags: Array<{ flag: string; severity: "high" | "medium"; reason: string; dps_discount_pct: number | null }>;
   sheet_dps_unreliable?: boolean;
@@ -211,7 +244,7 @@ export interface PobAuditResult {
     }>;
     configured_choices: Array<{ quest: string; act: string; choice: string }>;
   };
-  bottlenecks: Array<{ rank: number; category: "defence" | "offence" | "sustain" | "utility"; issue: string; fix: string; impact: string }>;
+  bottlenecks: Array<{ rank: number; category: "defence" | "offence" | "sustain" | "utility" | "passive"; issue: string; fix: string; impact: string }>;
   total_bottlenecks_found: number;
   omitted_count: number;
   verdict: string;
@@ -332,18 +365,7 @@ export function isGiantsBloodOneHandableBase(base: string, dataPath?: string): b
   return GIANTS_BLOOD_BASE_FALLBACK_RE.test(clean);
 }
 
-export const POE2_CLASSES_AND_ASCENDANCIES: Readonly<Record<string, readonly string[]>> = {
-  Warrior: ["Warbringer", "Titan", "Smith of Kitava"],
-  Mercenary: ["Witchhunter", "Witch Hunter", "Gemling Legionnaire", "Tactician"],
-  Monk: ["Invoker", "Acolyte of Chayula", "Martial Artist"],
-  Ranger: ["Deadeye", "Pathfinder"],
-  Huntress: ["Amazon", "Ritualist", "Spirit Walker"],
-  Sorceress: ["Stormweaver", "Chronomancer", "Disciple of Varashta"],
-  Witch: ["Blood Mage", "Infernalist", "Lich", "Abyssal Lich"],
-  Druid: ["Oracle", "Shaman"],
-  Duelist: ["Knight", "Master at Arms"],
-  Shadow: ["Assassin", "Infiltrator"],
-};
+export { POE2_CLASSES_AND_ASCENDANCIES };
 
 export function isRecognizedPoe2Class(className: string, ascendancy?: string): boolean {
   const clsNorm = className.trim().toLowerCase();
@@ -583,6 +605,19 @@ function readConfigNum(
 
 const MAX_KEY_MODS = 8;
 
+const DEFAULT_BASIC_WEAPON_SKILL_RE =
+  /^(?:dagger\s+stab|parry|mace\s+strike|sword\s+strike|axe\s+strike|claw\s+strike|flail\s+strike|bow\s+shot|crossbow\s+shot|quarterstaff\s+strike|spear\s+stab|raise\s+shield|shield\s+block|unarmed\s+strike|wand\s+attack|chaos\s+bolt|firebolt|freezing\s+shard|lightning\s+bolt|basic\s+attack|default\s+attack)$/i;
+
+const SECONDARY_LIFE_COST_SUPPORT_RE =
+  /^(?:atalui'?s\s+bloodletting|lifetap|blood\s+magic)(?:\s+(?:i|ii|iii|iv|v))?$/i;
+
+function compactKeyModLine(mod: string): string {
+  return mod
+    .replace(/\{(?:prefix|suffix|tags:[^}]*|range:[^}]*|variant:[^}]*)\}/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function keyModPriority(mod: string, isExplicit: boolean): number {
   const text = mod.replace(/\{[^}]*\}/g, "").trim();
   const explicitBonus = isExplicit ? 1 : 0;
@@ -610,15 +645,15 @@ function keyModPriority(mod: string, isExplicit: boolean): number {
   return isExplicit ? 50 : 40;
 }
 
-function summarizeItemKeyMods(item: PobItemSlot): string[] {
+function summarizeItemKeyMods(item: PobItemSlot, allowBonded = true): string[] {
   const entries = [
-    ...(item.implicits ?? []).map((mod, idx) => ({ mod, isExplicit: false, idx })),
+    ...(item.implicits ?? []).map((mod, idx) => ({ mod: compactKeyModLine(mod), isExplicit: false, idx })),
     ...(item.explicits ?? []).map((mod, idx) => ({
-      mod,
+      mod: compactKeyModLine(mod),
       isExplicit: true,
       idx: (item.implicits?.length ?? 0) + idx,
     })),
-  ];
+  ].filter((e) => e.mod.length > 0 && (allowBonded || !isBondedModLine(e.mod)));
   if (entries.length <= MAX_KEY_MODS) return entries.map((e) => e.mod);
   return entries
     .map((e) => ({ ...e, score: keyModPriority(e.mod, e.isExplicit) }))
@@ -875,40 +910,26 @@ function round2(n: number): number {
 function findDroppedItemsInXml(xml: string): Array<{ slot: string; item_id: number }> {
   const dropped: Array<{ slot: string; item_id: number }> = [];
   if (!xml) return dropped;
-  const itemsMatch = xml.match(/<Items\b([^>]*)>([\s\S]*?)<\/Items>/i);
-  if (!itemsMatch) return dropped;
-  const itemsAttrs = itemsMatch[1] ?? "";
-  const itemsBody = itemsMatch[2] ?? "";
+  const ast = parsePobXml(xml);
+  const itemsEl = findXmlElement(ast, "Items");
+  if (!itemsEl) return dropped;
 
   const definedIds = new Set<number>();
-  for (const m of itemsBody.matchAll(/<Item\b([^>]*)>/gi)) {
-    const idRaw = xmlAttr(m[1] ?? "", "id");
+  for (const itemEl of findAllXmlElements(itemsEl, "Item")) {
+    const idRaw = getXmlAttr(itemEl, "id");
     const id = idRaw ? Number(idRaw) : 0;
     if (Number.isFinite(id) && id > 0) definedIds.add(id);
   }
 
-  const activeSetId = xmlAttr(itemsAttrs, "activeItemSet");
-  let slotSource = itemsBody;
-  let foundSet = false;
-  let firstSetBody: string | null = null;
-  for (const m of itemsBody.matchAll(/<ItemSet\b([^>]*)>([\s\S]*?)<\/ItemSet>/gi)) {
-    foundSet = true;
-    const setAttrs = m[1] ?? "";
-    const setBody = m[2] ?? "";
-    if (firstSetBody === null) firstSetBody = setBody;
-    const sid = xmlAttr(setAttrs, "id");
-    if (activeSetId && sid === activeSetId) {
-      slotSource = setBody;
-      firstSetBody = null;
-      break;
-    }
-  }
-  if (foundSet && firstSetBody !== null) slotSource = firstSetBody;
+  const activeSetId = getXmlAttr(itemsEl, "activeItemSet");
+  const itemSets = getXmlChildren(itemsEl, "ItemSet");
+  const chosenSet = itemSets.length
+    ? (itemSets.find((s) => activeSetId && getXmlAttr(s, "id") === activeSetId) ?? itemSets[0]!)
+    : itemsEl;
 
-  for (const m of slotSource.matchAll(/<Slot\b([^>]*)>/gi)) {
-    const attrs = m[1] ?? "";
-    const slotName = xmlAttr(attrs, "name");
-    const idRaw = xmlAttr(attrs, "itemId");
+  for (const slotEl of findAllXmlElements(chosenSet, "Slot")) {
+    const slotName = getXmlAttr(slotEl, "name");
+    const idRaw = getXmlAttr(slotEl, "itemId");
     const id = idRaw ? Number(idRaw) : 0;
     if (slotName && id > 0 && !definedIds.has(id)) {
       dropped.push({ slot: slotName, item_id: id });
@@ -1885,15 +1906,27 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     }
   }
 
-  const hasVisionRune = build.items.some((item) =>
-    (item.runes ?? []).some((r) => /^\s*vision rune\s*$/i.test(r)),
-  );
-  if (hasVisionRune) {
-    migration_notes.push({
-      flag: "removed_vision_rune_1_0",
-      severity: "low",
-      reason: "PoE2 1.0.0 migration: Vision Runes can no longer be obtained.",
-    });
+  const seenRemovedRunes = new Set<string>();
+  for (const item of build.items) {
+    for (const rawRune of item.runes ?? []) {
+      const cleanRune = rawRune.trim();
+      const key = cleanRune.toLowerCase();
+      if (!cleanRune || seenRemovedRunes.has(key) || !isRemovedRune(cleanRune)) continue;
+      seenRemovedRunes.add(key);
+      if (key === "vision rune") {
+        migration_notes.push({
+          flag: "removed_vision_rune_1_0",
+          severity: "low",
+          reason: "PoE2 1.0.0 migration: Vision Runes can no longer be obtained.",
+        });
+      } else {
+        migration_notes.push({
+          flag: "removed_rune_1_0",
+          severity: "low",
+          reason: `PoE2 1.0.0 migration: ${cleanRune} is removed/disabled and can no longer be obtained.`,
+        });
+      }
+    }
   }
 
   const charmItemsCount = build.items.filter((i) => /^Charm\s+\d+$/i.test(i.slot)).length;
@@ -1941,8 +1974,10 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     return Boolean(item.isSwap || /\b(?:Swap|Set 3)$/i.test(item.slot));
   };
 
+  // Bonded: rune modifiers are strictly Shaman-only (or Wisdom of the Maji / explicit enabler)
+  const bonded_active = isBondedActiveForBuild(build);
   const equipped: PobAuditGearEntry[] = build.items.map((item) => {
-    const socketBoundRunes = (item.runes ?? []).filter((r) => isSocketBoundRune(r));
+    const boundInfo = detectSocketBoundRunesOnItem(item);
     return {
       slot: item.slot,
       name: item.name,
@@ -1952,8 +1987,13 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
       ...(item.corrupted ? { corrupted: true } : {}),
       is_swap: isSwapItem(item),
       ...(item.runes && item.runes.length > 0 ? { runes: item.runes } : {}),
-      ...(socketBoundRunes.length > 0 ? { socket_bound_runes: socketBoundRunes } : {}),
-      key_mods: summarizeItemKeyMods(item),
+      ...(boundInfo.locked_socket_count > 0
+        ? {
+            socket_bound_runes: boundInfo.locked_runes,
+            replaceable_sockets: boundInfo.replaceable_sockets,
+          }
+        : {}),
+      key_mods: summarizeItemKeyMods(item, bonded_active),
     };
   });
 
@@ -2078,8 +2118,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   }
 
   // Bonded: rune modifiers are strictly Shaman-only (CanUseBonded = false on all other ascendancies)
-  const allowBonded = canUseBondedRunes(build);
-  if (!allowBonded) {
+  if (!bonded_active) {
     const bondedSlots: string[] = [];
     const activeBondedSlots: string[] = [];
     for (const item of build.items) {
@@ -2105,13 +2144,15 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     }
   }
 
-  // Socket-bound runes (e.g. Astrid's Creativity, Serle's Triumph, Legacy of ...) permanently lock their socket and can NEVER be replaced
+  // Socket-bound runes (e.g. Uhtred's Sidereus, Astrid's Creativity, Serle's Triumph, Legacy of ...) permanently lock their socket and can NEVER be replaced
   const socketBoundSlots: string[] = [];
   for (const item of build.items) {
-    const bound = (item.runes ?? []).filter((r) => isSocketBoundRune(r));
-    if (bound.length === 0) continue;
+    const boundInfo = detectSocketBoundRunesOnItem(item);
+    if (boundInfo.locked_socket_count === 0) continue;
     const swapTag = isSwapItem(item) ? " (swap)" : "";
-    socketBoundSlots.push(`${item.slot}${swapTag} (${item.name}: ${bound.join(", ")})`);
+    socketBoundSlots.push(
+      `${item.slot}${swapTag} (${item.name}: ${boundInfo.locked_runes.join(", ")}; ${boundInfo.replaceable_sockets} replaceable socket(s))`,
+    );
   }
   if (socketBoundSlots.length > 0) {
     notable_interactions.push(
@@ -2201,9 +2242,16 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
 
   let landmarkMap = new Map<number, string[]>();
   let radiusHints: RadiusJewelAuditHint[] = [];
+  let deadPassivesResult: ReturnType<typeof analyzeDeadPassives> = {
+    dead_passives: [],
+    dead_passive_count: 0,
+    radius_jewel_passives: [],
+    connector_node_ids: [],
+  };
   try {
     landmarkMap = getJewelSocketLandmarkMap(tree.jewel_sockets.map((s) => s.node_id));
     radiusHints = auditRadiusJewelPlacements(build, tree);
+    deadPassivesResult = analyzeDeadPassives(build);
   } catch {
     // Bundled tree pack unavailable; skip landmark and radius geometry analysis safely.
   }
@@ -2226,6 +2274,32 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     flags: findJewelIssues(j, build.level, damage_breakdown, build.ascendancy, isBurstOrNonAs),
   }));
 
+  let variant_overrides: PobAuditResult["tree_summary"]["variant_overrides"];
+  if (build.variantOverrides && Object.keys(build.variantOverrides).length > 0) {
+    try {
+      const decoded = decodeVariantOverrides(build);
+      if (decoded.length > 0) {
+        variant_overrides = decoded.map((ov) => ({
+          node_id: ov.node_id,
+          node_name: ov.node_name,
+          effect_id: ov.effect_id,
+          ...(ov.selected_name ? { variant_name: ov.selected_name } : {}),
+          ...(ov.selected_stats.length > 0 ? { effects: ov.selected_stats } : {}),
+        }));
+      }
+    } catch {
+      variant_overrides = Object.entries(build.variantOverrides)
+        .map(([nid, eid]) => [Number(nid), Number(eid)] as const)
+        .filter(([nid, eid]) => Number.isFinite(nid) && nid > 0 && Number.isFinite(eid))
+        .sort((a, b) => a[0] - b[0])
+        .map(([node_id, effect_id]) => ({
+          node_id,
+          node_name: `Node #${node_id}`,
+          effect_id,
+        }));
+    }
+  }
+
   const tree_summary: PobAuditResult["tree_summary"] = {
     pob_tree_version: tree.pob_tree_version,
     regular_points_spent: tree.regular_points_spent,
@@ -2245,6 +2319,18 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     }),
     empty_jewel_sockets: tree.empty_jewel_sockets,
     unknown_node_count: tree.unknown_node_ids.length,
+    ...(deadPassivesResult.dead_passives.length > 0
+      ? {
+          dead_passives: deadPassivesResult.dead_passives.slice(0, 12),
+          dead_passive_count: deadPassivesResult.dead_passive_count,
+        }
+      : {}),
+    ...(deadPassivesResult.radius_jewel_passives.length > 0
+      ? {
+          radius_jewel_passives: deadPassivesResult.radius_jewel_passives.slice(0, 8),
+        }
+      : {}),
+    ...(variant_overrides && variant_overrides.length > 0 ? { variant_overrides } : {}),
     ...(tree.jewel_sockets.length > 0
       ? {
           visual_hint:
@@ -2256,7 +2342,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   // Bottleneck detection
   const bottlenecks: PobAuditResult["bottlenecks"] = [];
   const pushBottleneck = (
-    category: "defence" | "offence" | "sustain" | "utility",
+    category: "defence" | "offence" | "sustain" | "utility" | "passive",
     issue: string,
     fix: string,
     impact: string,
@@ -2738,6 +2824,65 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     );
   }
 
+  // 8k-bis. Non-active / secondary 5–6L damage skills with Life-cost drain (Atalui's Bloodletting / Lifetap / Blood Magic)
+  const hasBloodMagicKeystone = tree.keystones.some((k) => /^blood\s+magic$/i.test(k.name.trim()));
+  const secondary_skill_sustain: NonNullable<NonNullable<PobAuditResult["sustain_summary"]>["secondary_skill_sustain"]> = [];
+  if (!is_ci) {
+    for (let idx = 0; idx < build.skillGroups.length; idx++) {
+      const g = build.skillGroups[idx]!;
+      if (!g.enabled || g === mainGroup || idx === build.mainSkillGroup) continue;
+      const activeGem = g.gems.find((gm) => gm.enabled && !gm.isSupport);
+      if (!activeGem) continue;
+      const enabledSupports = g.gems.filter((gm) => gm.enabled && gm.isSupport);
+      if (enabledSupports.length < 4) continue;
+      const lifeCostSources: string[] = [];
+      for (const sup of enabledSupports) {
+        const cleanSup = stripSupportSuffix(sup.name);
+        if (SECONDARY_LIFE_COST_SUPPORT_RE.test(cleanSup)) {
+          const trimmed = sup.name.trim();
+          if (!lifeCostSources.includes(trimmed)) lifeCostSources.push(trimmed);
+        }
+      }
+      if (hasBloodMagicKeystone && lifeCostPerSec <= 0 && !lifeCostSources.some((src) => /blood\s+magic/i.test(src))) {
+        lifeCostSources.push("Blood Magic (keystone)");
+      }
+      if (lifeCostSources.length === 0) continue;
+      const links = 1 + enabledSupports.length;
+      const wsLabel = g.weaponSets?.length ? ` on WS${g.weaponSets.join("/")}` : "";
+      const sourceLabel = lifeCostSources.join(" + ");
+      const activeNote =
+        lifeCostPerSec <= 0
+          ? `Active main skill (${build.mainSkill ?? "current"}) reports 0 Life cost/sec, masking ${activeGem.name}'s ${sourceLabel} drain.`
+          : `Not included in active main skill (${build.mainSkill ?? "current"}) Life cost/sec (${Math.round(lifeCostPerSec)}/s).`;
+      const recoveryNote =
+        lifeLeechRate <= 0
+          ? " Build reports 0 Life Leech (LifeLeechGainRate: 0)."
+          : hasAbundance
+            ? ` Abundance cuts Full-Life leech by -80% (~${Math.round(lifeLeechRate * 0.2)}/s).`
+            : "";
+      secondary_skill_sustain.push({
+        skill: activeGem.name,
+        links,
+        ...(g.weaponSets?.length ? { weapon_sets: g.weaponSets } : {}),
+        life_cost_sources: lifeCostSources,
+        note: `${activeGem.name} (${links}L${wsLabel}) uses ${sourceLabel}. ${activeNote}${recoveryNote}`,
+      });
+    }
+    if (secondary_skill_sustain.length > 0) {
+      const top = secondary_skill_sustain[0]!;
+      const wsDiffers = Boolean(top.weapon_sets?.length && !top.weapon_sets.includes(active_weapon_set));
+      if (lifeCostPerSec <= 0 || wsDiffers) {
+        const more = secondary_skill_sustain.length > 1 ? ` (+${secondary_skill_sustain.length - 1} more)` : "";
+        pushBottleneck(
+          "sustain",
+          `Hidden secondary-skill Life cost: ${top.skill} (${top.links}L${top.weapon_sets?.length ? `, WS${top.weapon_sets.join("/")}` : ""}) uses ${top.life_cost_sources.join(" + ")}${more} — not reflected in active ${build.mainSkill ?? "main skill"}'s sustain_summary`,
+          `Inspect ${top.skill} directly (e.g. poe2_whatif with main_skill="${top.skill}") and verify Life Leech / Life Leech III (Overleech) covers its Life drain${hasAbundance ? " (Abundance cuts Full-Life leech by -80% and resets overflow on weapon swap)" : ""}.`,
+          "Prevents unmeasured self-drain deaths when swapping to or casting your secondary 5–6L skill.",
+        );
+      }
+    }
+  }
+
   // 8l. Hyrri's Draw (Bow-only Lineage support) socketed on non-Bow skills
   const hasAnyBowEquipped = build.items.some((i) => /\bbow\b/i.test(i.base) && !/\bcrossbow\b/i.test(i.base));
   const BOW_SKILL_RE =
@@ -2867,11 +3012,20 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
 
   // 9a-extra. Empty support sockets on enabled auto-scaled Ascendancy/item-granted skills
   if (build.level >= 80) {
-    for (const g of build.skillGroups) {
+    for (let idx = 0; idx < build.skillGroups.length; idx++) {
+      const g = build.skillGroups[idx]!;
       if (!g.enabled) continue;
       const activeGem = g.gems.find((gm) => gm.enabled && !gm.isSupport);
       const activeName = activeGem?.name ?? g.label;
       if (!isAutoScaledGrantedSkill(g, activeName)) continue;
+      const isMainGroup = g === mainGroup || idx === build.mainSkillGroup;
+      if (
+        !isMainGroup &&
+        (/^default\s+attack$/i.test((g.source ?? "").trim()) ||
+          DEFAULT_BASIC_WEAPON_SKILL_RE.test(activeName.trim()))
+      ) {
+        continue;
+      }
       const gSupports = g.gems.filter((gm) => gm.enabled && gm.isSupport).length;
       if (gSupports < 5) {
         const emptyCount = 5 - gSupports;
@@ -2953,6 +3107,23 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     } else if (hint.resolution_mode === "hint_only") {
       notable_interactions.push(hint.message);
     }
+  }
+
+  // 9c-ter. Dead passives allocated with no matching skill, weapon, or jewel radius benefit
+  if (deadPassivesResult.dead_passives.length > 0) {
+    const shown = deadPassivesResult.dead_passives
+      .slice(0, 5)
+      .map((p) => `${p.name} (#${p.node_id})`)
+      .join(", ");
+    const extra = deadPassivesResult.dead_passive_count > 5
+      ? `, +${deadPassivesResult.dead_passive_count - 5} more`
+      : "";
+    pushBottleneck(
+      "passive",
+      `${deadPassivesResult.dead_passive_count} dead passive(s) allocated with no matching skill/weapon: ${shown}${extra}`,
+      "Refund these unused passives for gold and reallocate into active scaling or defense nodes.",
+      `Reclaims ${deadPassivesResult.dead_passive_count} wasted passive point(s) outside all active jewel radii and not required for pathing.`,
+    );
   }
 
   // 9d. Incomplete Ascendancy points on endgame characters
@@ -3159,7 +3330,13 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
   const manaRegenSummary = Math.max(0, pickStat(s, "ManaRegenRecovery"));
   const manaLeechSummary = Math.max(0, pickStat(s, "ManaLeechGainRate"));
   const sustain_summary: PobAuditResult["sustain_summary"] =
-    lifeCostPerSec > 0 || lifeLeechRate > 0 || lifeRegenRate > 0 || manaCostPerSecSummary > 0 || manaRegenSummary > 0 || manaLeechSummary > 0
+    lifeCostPerSec > 0 ||
+    lifeLeechRate > 0 ||
+    lifeRegenRate > 0 ||
+    manaCostPerSecSummary > 0 ||
+    manaRegenSummary > 0 ||
+    manaLeechSummary > 0 ||
+    secondary_skill_sustain.length > 0
       ? {
           ...(lifeCostPerSec > 0 ? { life_cost_per_sec: Math.round(lifeCostPerSec * 10) / 10 } : {}),
           ...(lifeLeechRate > 0 ? { life_leech_rate: Math.round(lifeLeechRate * 10) / 10 } : {}),
@@ -3167,6 +3344,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
           ...(manaCostPerSecSummary > 0 ? { mana_cost_per_sec: Math.round(manaCostPerSecSummary * 10) / 10 } : {}),
           ...(manaRegenSummary > 0 ? { mana_regen_rate: Math.round(manaRegenSummary * 10) / 10 } : {}),
           ...(manaLeechSummary > 0 ? { mana_leech_rate: Math.round(manaLeechSummary * 10) / 10 } : {}),
+          ...(secondary_skill_sustain.length > 0 ? { secondary_skill_sustain } : {}),
         }
       : undefined;
 
@@ -3238,6 +3416,7 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
     config_summary,
     gear_summary: {
       active_weapon_set,
+      bonded_active,
       equipped,
       empty_main_slots: actionableEmptySlots,
       weapon_swap_items,

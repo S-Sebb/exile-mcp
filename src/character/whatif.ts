@@ -1,4 +1,7 @@
 /** "What if" on a character: apply changes in Path of Building's own calculator and report before/after/delta. */
+import { existsSync, readFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
+import { resolveDataPath } from "../paths.js";
 import { EngineError, runOp, resolveEngine, NoEngineError } from "../pob/engine.js";
 import { saveLocalPobBuild, validateLocalPobSaveName } from "../pob/localDiscovery.js";
 import {
@@ -13,6 +16,7 @@ import { verifyPobBuildInvariants } from "../pob/buildVerifier.js";
 import {
   diffBuildInvariants,
   extractBuildInvariants,
+  POE2_EXPOSURE_PENALTY_PCT,
   type BuildConstraints,
   type InvariantRegression,
 } from "../pob/invariants.js";
@@ -88,6 +92,488 @@ interface RawWhatIf {
 }
 
 const MAX_COMPARE = 100;
+const MAX_MULTI_WS_SKILLS = 4;
+
+const LIFE_COST_SUPPORT_RE =
+  /^(?:atalui['’]?s\s+bloodletting|lifetap|blood\s+magic)(?:\s+(?:i|ii|iii|iv|v))?$/i;
+
+const ZERO_DPS_UTILITY_SKILL_RE =
+  /^(?:herald\s+of\s+|cast\s+on\s+|cast\s+when\s+|(?:elemental|barrier|reaper'?s)\s+invocation\b|spellslinger\b|blasphemy\b|ghost\s+dance\b|wind\s+dancer\b|grim\s+feast\b|arctic\s+armour\b|purity\s+of\s+|(?:defiance|war|dread)\s+banner\b|(?:temporal\s+chains|flammability|conductivity|hypothermia|despair|enfeeble|elemental\s+weakness|vulnerability)\b|(?:assassin|sniper|voltaic|freezing)'?s?\s+mark\b|(?:molten\s+shell|steelskin|immortal\s+call|bone\s+armour|time\s+of\s+need)\b|(?:determination|grace|discipline|clarity|vitality|precision|anger|hatred|wrath|malevolence|haste|zealotry)\b|.*?\b(?:banner|aura)\b$)/i;
+
+function isLifeCostSupportName(name: string): boolean {
+  const cleaned = name
+    .trim()
+    .replace(/\s+support$/i, "")
+    .trim();
+  return LIFE_COST_SUPPORT_RE.test(cleaned);
+}
+
+function skillDpsValue(entry: SkillDps): number | null {
+  const vals = [entry.CombinedDPS, entry.TotalDPS, entry.TotalDotDPS].filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v),
+  );
+  if (vals.length === 0) return null;
+  return Math.max(...vals);
+}
+
+function lookupReportedSkillDps(
+  raw: RawWhatIf,
+  groupIndex: number,
+  skillLower: string,
+  nameCount: number,
+): number | null {
+  for (const list of [raw.after?.skills, raw.before?.skills]) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    const byIdx = list.find(
+      (s) =>
+        s &&
+        s.index === groupIndex &&
+        (!s.skill || s.skill.trim().toLowerCase() === skillLower),
+    );
+    if (byIdx) {
+      const val = skillDpsValue(byIdx);
+      if (val !== null) return val;
+    }
+    const nameMatches = list.filter(
+      (s) => s && typeof s.skill === "string" && s.skill.trim().toLowerCase() === skillLower,
+    );
+    if (nameMatches.length === 1 && (nameCount === 1 || !byIdx)) {
+      const val = skillDpsValue(nameMatches[0]!);
+      if (val !== null) return val;
+    }
+  }
+  return null;
+}
+
+type ExtendedStats = CharacterStats & Record<string, number | undefined>;
+
+export interface MultiWsSkillSummary {
+  skill: string;
+  weapon_set: 1 | 2;
+  dps: number | null;
+  ehp: number | null;
+  armour: number | null;
+  worst_exposed_res_pct: number | null;
+  net_life_sustain_per_sec: number | null;
+  net_mana_sustain_per_sec: number | null;
+  /** True when this change *newly introduced or worsened* a Life/Mana self-drain deficit (delta regression). */
+  self_drain_alert: boolean;
+  /** True when the resulting build actively drains Life (<-25/s with active Life cost) or Mana (<-5/s with active Mana cost), even if pre-existing. */
+  self_drain_active: boolean;
+  /** True when this change *newly dropped* uncapped elemental res further below maxRes + 30% Exposure (delta regression). */
+  exposure_alert: boolean;
+  /** True when post-Exposure elemental res is currently below its max elemental res cap (e.g. <75%), even if pre-existing. */
+  exposure_under_cap: boolean;
+  alerts?: string[];
+  error?: string;
+}
+
+interface MultiWsTarget {
+  group_index: number;
+  skill: string;
+  skillRef: string | number;
+  weapon_set: 1 | 2;
+  declared_weapon_set?: 1 | 2;
+  isPrimary: boolean;
+  priority: number;
+}
+
+function finiteNum(s: ExtendedStats, key: string): number | null {
+  const v = s[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function eleExposedRes(
+  s: ExtendedStats,
+  el: "Fire" | "Cold" | "Lightning",
+): { uncapped: number; maxRes: number; exposed: number } | null {
+  const capped = finiteNum(s, `${el}Resist`);
+  const overCapRaw = finiteNum(s, `${el}ResistOverCap`);
+  const overCap = overCapRaw !== null ? Math.max(0, overCapRaw) : null;
+  const totalRaw = finiteNum(s, `${el}ResistTotal`);
+  const maxRaw = finiteNum(s, `${el}ResistMax`);
+  const maxRes = maxRaw !== null && maxRaw > 0 ? maxRaw : Math.max(75, capped ?? 75);
+
+  let uncapped: number | null = null;
+  if (totalRaw !== null) {
+    const derived = capped !== null && overCap !== null ? capped + overCap : totalRaw;
+    uncapped = Math.max(totalRaw, derived);
+  } else if (capped !== null && overCap !== null) {
+    uncapped = capped + overCap;
+  } else if (overCap !== null) {
+    uncapped = maxRes + overCap;
+  } else if (capped !== null) {
+    uncapped = capped;
+  }
+  if (uncapped === null) return null;
+  return {
+    uncapped: round(uncapped),
+    maxRes: round(maxRes),
+    exposed: round(Math.min(maxRes, uncapped - POE2_EXPOSURE_PENALTY_PCT)),
+  };
+}
+
+function worstExposedResPct(s: ExtendedStats): number | null {
+  let worst: number | null = null;
+  for (const el of ["Fire", "Cold", "Lightning"] as const) {
+    const r = eleExposedRes(s, el);
+    if (!r) continue;
+    if (worst === null || r.exposed < worst) worst = r.exposed;
+  }
+  return worst;
+}
+
+function sustainMetrics(s: ExtendedStats, kind: "Life" | "Mana"): {
+  cost: number;
+  recovery: number;
+  net: number | null;
+  hasRecovery: boolean;
+} {
+  const perSecCost = finiteNum(s, `${kind}PerSecondCost`);
+  const rawCost = finiteNum(s, `${kind}Cost`);
+  const speed = finiteNum(s, "Speed");
+  const cost =
+    perSecCost !== null && perSecCost >= 0
+      ? perSecCost
+      : rawCost !== null && rawCost >= 0 && speed !== null && speed > 0
+        ? rawCost * speed
+        : 0;
+  const leech = finiteNum(s, `${kind}LeechGainRate`);
+  const regen = finiteNum(s, `${kind}RegenRecovery`) ?? finiteNum(s, `${kind}Regen`);
+  const hasRecovery = leech !== null || regen !== null;
+  const recovery = Math.max(0, leech ?? 0) + Math.max(0, regen ?? 0);
+  const hasAny = perSecCost !== null || rawCost !== null || hasRecovery;
+  return {
+    cost: round(cost),
+    recovery: round(recovery),
+    net: hasAny ? round(recovery - cost) : null,
+    hasRecovery,
+  };
+}
+
+function summarizeMultiWsPair(
+  target: MultiWsTarget,
+  beforeRaw: ExtendedStats,
+  afterRaw: ExtendedStats,
+): MultiWsSkillSummary {
+  const alerts: string[] = [];
+
+  // Exposure regression check (delta) + absolute post-Exposure under-cap check (PoE2 1.0 -30% Exposure vs maxRes).
+  let exposure_alert = false;
+  let exposure_under_cap = false;
+  const underCapDetails: string[] = [];
+  for (const el of ["Fire", "Cold", "Lightning"] as const) {
+    const b = eleExposedRes(beforeRaw, el);
+    const a = eleExposedRes(afterRaw, el);
+    if (!a) continue;
+    if (a.exposed < a.maxRes) {
+      exposure_under_cap = true;
+      underCapDetails.push(`${el} ${a.exposed}% < ${a.maxRes}% cap`);
+    }
+    if (!b) continue;
+    const threshold = round(a.maxRes + POE2_EXPOSURE_PENALTY_PCT);
+    if (a.uncapped < threshold && a.exposed < b.exposed) {
+      exposure_alert = true;
+      alerts.push(
+        `${el} res ${a.uncapped}% < ${threshold}% Exposure threshold (post-Exposure ${b.exposed}% -> ${a.exposed}%)`,
+      );
+    }
+  }
+  if (!exposure_alert && exposure_under_cap) {
+    alerts.push(
+      `Pre-existing Exposure vulnerability: post-Exposure ${underCapDetails.join(", ")}`,
+    );
+  }
+
+  // Net Life & Mana sustain regression check (delta) + absolute active self-drain check.
+  const bLife = sustainMetrics(beforeRaw, "Life");
+  const aLife = sustainMetrics(afterRaw, "Life");
+  const bMana = sustainMetrics(beforeRaw, "Mana");
+  const aMana = sustainMetrics(afterRaw, "Mana");
+
+  const activeLifeDrain = aLife.cost > 0 && aLife.net !== null && aLife.net < -25;
+  const activeManaDrain = aMana.cost > 0 && aMana.net !== null && aMana.net < -5;
+  const self_drain_active = activeLifeDrain || activeManaDrain;
+
+  let self_drain_alert = false;
+  let lifeDrainRegressed = false;
+  let manaDrainRegressed = false;
+  if (
+    aLife.cost > 0 &&
+    (bLife.hasRecovery || aLife.hasRecovery) &&
+    aLife.net !== null &&
+    aLife.net < 0 &&
+    bLife.net !== null &&
+    (bLife.net >= 0 || aLife.net < bLife.net - Math.max(10, Math.abs(bLife.net) * 0.1))
+  ) {
+    self_drain_alert = true;
+    lifeDrainRegressed = true;
+    alerts.push(
+      `Life self-drain ${aLife.net}/s (cost ${aLife.cost}/s vs rec ${aLife.recovery}/s; was ${bLife.net >= 0 ? "+" : ""}${bLife.net}/s)`,
+    );
+  }
+  if (
+    aMana.cost > 0 &&
+    (bMana.hasRecovery || aMana.hasRecovery) &&
+    aMana.net !== null &&
+    aMana.net < 0 &&
+    bMana.net !== null &&
+    (bMana.net >= 0 || aMana.net < bMana.net - Math.max(5, Math.abs(bMana.net) * 0.1))
+  ) {
+    self_drain_alert = true;
+    manaDrainRegressed = true;
+    alerts.push(
+      `Mana self-drain ${aMana.net}/s (cost ${aMana.cost}/s vs rec ${aMana.recovery}/s; was ${bMana.net >= 0 ? "+" : ""}${bMana.net}/s)`,
+    );
+  }
+  if (!lifeDrainRegressed && activeLifeDrain) {
+    alerts.push(
+      `Active Life self-drain ${aLife.net}/s (cost ${aLife.cost}/s vs rec ${aLife.recovery}/s; pre-existing)`,
+    );
+  }
+  if (!manaDrainRegressed && activeManaDrain) {
+    alerts.push(
+      `Active Mana self-drain ${aMana.net}/s (cost ${aMana.cost}/s vs rec ${aMana.recovery}/s; pre-existing)`,
+    );
+  }
+
+  const dpsVal = finiteNum(afterRaw, "CombinedDPS") ?? finiteNum(afterRaw, "FullDPS");
+  const ehpVal = finiteNum(afterRaw, "TotalEHP");
+  const armourVal = finiteNum(afterRaw, "Armour");
+
+  return {
+    skill: target.skill,
+    weapon_set: target.weapon_set,
+    dps: dpsVal !== null ? round(dpsVal) : null,
+    ehp: ehpVal !== null ? round(ehpVal) : null,
+    armour: armourVal !== null ? round(armourVal) : null,
+    worst_exposed_res_pct: worstExposedResPct(afterRaw),
+    net_life_sustain_per_sec: aLife.net,
+    net_mana_sustain_per_sec: aMana.net,
+    self_drain_alert,
+    self_drain_active,
+    exposure_alert,
+    exposure_under_cap,
+    ...(alerts.length ? { alerts } : {}),
+  };
+}
+
+interface MultiWsCandidate extends MultiWsTarget {
+  reportedDps: number | null;
+  isLifeCostRisk: boolean;
+  isMetaUtility: boolean;
+  isDefault: boolean;
+  isGranted: boolean;
+  supportCount: number;
+  hasSingleDeclaredWs: boolean;
+}
+
+function selectMultiWsTargets(
+  postBuild: ParsedPobBuild,
+  raw: RawWhatIf,
+  character: Character,
+  opts: RunWhatIfOptions,
+): MultiWsTarget[] {
+  const primaryWs: 1 | 2 = raw.active_weapon_set === 2 || opts.activeWeaponSet === 2 ? 2 : 1;
+  const primarySkillName = (
+    raw.main_skill ??
+    raw.after.skills.find((s) => s.main)?.skill ??
+    character.mainSkill ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const primaryGroupIdx =
+    typeof raw.main_socket_group === "number"
+      ? raw.main_socket_group
+      : postBuild.mainSkillGroup != null
+        ? postBuild.mainSkillGroup + 1
+        : undefined;
+
+  const activeNameCounts = new Map<string, number>();
+  const candidates: MultiWsCandidate[] = [];
+
+  for (let i = 0; i < postBuild.skillGroups.length; i++) {
+    const g = postBuild.skillGroups[i]!;
+    if (!g.enabled) continue;
+    const enabledActive = g.gems.find((gm) => gm.enabled && !gm.isSupport);
+    if (!enabledActive) continue;
+    const skill = enabledActive.name.trim();
+    if (!skill) continue;
+    const lower = skill.toLowerCase();
+    activeNameCounts.set(lower, (activeNameCounts.get(lower) ?? 0) + 1);
+
+    const groupIndex = i + 1;
+    const source = (g.source ?? "").trim();
+    const isDefault = /^Default Attack$/i.test(source) || /^default attack$/i.test(skill);
+    const isGranted = /^(?:Tree:|Item:)/i.test(source);
+    const enabledSupports = g.gems.filter((gm) => gm.enabled && gm.isSupport);
+    const supportCount = enabledSupports.length;
+    const isLifeCostRisk =
+      supportCount >= 3 && enabledSupports.some((gm) => isLifeCostSupportName(gm.name));
+    const isMetaUtility = ZERO_DPS_UTILITY_SKILL_RE.test(skill);
+    const validSets = (g.weaponSets ?? []).filter((ws): ws is 1 | 2 => ws === 1 || ws === 2);
+    const weaponSet: 1 | 2 =
+      validSets.length === 1
+        ? validSets[0]!
+        : groupIndex === primaryGroupIdx || (primarySkillName && lower === primarySkillName)
+          ? primaryWs
+          : validSets.includes(1)
+            ? 1
+            : validSets.includes(2)
+              ? 2
+              : postBuild.activeWeaponSet === 2
+                ? 2
+                : 1;
+
+    const isPrimary =
+      weaponSet === primaryWs &&
+      ((raw.main_socket_group !== undefined && groupIndex === raw.main_socket_group) ||
+        (Boolean(primarySkillName) && lower === primarySkillName));
+
+    candidates.push({
+      group_index: groupIndex,
+      skill,
+      skillRef: skill,
+      weapon_set: weaponSet,
+      ...(validSets.length === 1 ? { declared_weapon_set: validSets[0]! } : {}),
+      isPrimary,
+      priority: 0,
+      reportedDps: null,
+      isLifeCostRisk,
+      isMetaUtility,
+      isDefault,
+      isGranted,
+      supportCount,
+      hasSingleDeclaredWs: validSets.length === 1,
+    });
+  }
+
+  const wsHasDamageSkill = new Map<1 | 2, boolean>([
+    [1, false],
+    [2, false],
+  ]);
+  const wsHasPositiveDps = new Map<1 | 2, boolean>([
+    [1, false],
+    [2, false],
+  ]);
+
+  for (const c of candidates) {
+    const lower = c.skill.toLowerCase();
+    const nameCount = activeNameCounts.get(lower) ?? 0;
+    if (nameCount > 1) {
+      c.skillRef = c.group_index;
+    }
+    c.reportedDps = lookupReportedSkillDps(raw, c.group_index, lower, nameCount);
+    const hasPosDps = c.reportedDps !== null && c.reportedDps > 0;
+    if (hasPosDps) {
+      wsHasPositiveDps.set(c.weapon_set, true);
+      wsHasDamageSkill.set(c.weapon_set, true);
+    } else if (!c.isDefault && !c.isMetaUtility && c.reportedDps !== 0) {
+      wsHasDamageSkill.set(c.weapon_set, true);
+    }
+  }
+
+  for (const c of candidates) {
+    let priority = c.supportCount * 10;
+    if (c.isPrimary) priority += 1000;
+    if (c.hasSingleDeclaredWs) priority += 200;
+    if (c.isDefault) priority -= 500;
+    else if (c.isGranted) priority -= 50;
+
+    if (c.reportedDps !== null && c.reportedDps > 0) {
+      priority += 300 + Math.min(90, Math.round(Math.log10(c.reportedDps + 1) * 10));
+    } else if (c.reportedDps === 0) {
+      priority -= 300;
+    }
+
+    if (
+      c.isMetaUtility &&
+      !(c.reportedDps !== null && c.reportedDps > 0) &&
+      wsHasDamageSkill.get(c.weapon_set)
+    ) {
+      priority -= 250;
+    }
+
+    if (c.isLifeCostRisk) {
+      priority += 150;
+    }
+
+    c.priority = priority;
+  }
+
+  candidates.sort((a, b) => b.priority - a.priority || a.group_index - b.group_index);
+
+  const seen = new Set<string>();
+  const picked: MultiWsCandidate[] = [];
+  const tryPick = (c: MultiWsCandidate | undefined): boolean => {
+    if (!c || picked.length >= MAX_MULTI_WS_SKILLS) return false;
+    const key = `${c.skill.toLowerCase()}::ws${c.weapon_set}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    picked.push(c);
+    return true;
+  };
+
+  // 1. Always keep the primary evaluated skill (reuses the main whatif result).
+  const primary = candidates.find((c) => c.isPrimary);
+  tryPick(primary);
+
+  const otherWs: 1 | 2 = primaryWs === 1 ? 2 : 1;
+
+  // 2a. Reserve the best non-Life-cost damage skill on the non-primary weapon set
+  // (falling back to any viable damage skill, then any skill on that weapon set).
+  const otherCandidates = candidates.filter((c) => c.weapon_set === otherWs);
+  if (otherCandidates.length > 0) {
+    const isViable = (c: MultiWsCandidate) =>
+      !c.isDefault &&
+      c.reportedDps !== 0 &&
+      (!c.isMetaUtility || (c.reportedDps !== null && c.reportedDps > 0));
+    const otherPrimaryDps =
+      otherCandidates.find((c) => isViable(c) && !c.isLifeCostRisk) ??
+      otherCandidates.find(isViable) ??
+      otherCandidates[0];
+    tryPick(otherPrimaryDps);
+  }
+
+  // 2b. Ensure distinct high-risk Life-cost sustain skills (4-6L with Atalui's Bloodletting,
+  // Lifetap, or Blood Magic) are preserved alongside the clear/DPS skill on each weapon set.
+  for (const ws of [otherWs, primaryWs] as const) {
+    const lifeCostCandidate = candidates.find(
+      (c) =>
+        c.weapon_set === ws &&
+        c.isLifeCostRisk &&
+        !seen.has(`${c.skill.toLowerCase()}::ws${c.weapon_set}`),
+    );
+    tryPick(lifeCostCandidate);
+  }
+
+  // 3. Fill any remaining budget by priority, skipping explicitly 0-DPS non-primary,
+  // non-Life-cost skills when that weapon set already has positive-DPS skills.
+  for (const c of candidates) {
+    if (picked.length >= MAX_MULTI_WS_SKILLS) break;
+    if (
+      c.reportedDps === 0 &&
+      !c.isPrimary &&
+      !c.isLifeCostRisk &&
+      wsHasPositiveDps.get(c.weapon_set)
+    ) {
+      continue;
+    }
+    tryPick(c);
+  }
+
+  picked.sort((a, b) => b.priority - a.priority || a.group_index - b.group_index);
+  return picked.map(({ group_index, skill, skillRef, weapon_set, declared_weapon_set, isPrimary, priority }) => ({
+    group_index,
+    skill,
+    skillRef,
+    weapon_set,
+    ...(declared_weapon_set !== undefined ? { declared_weapon_set } : {}),
+    isPrimary,
+    priority,
+  }));
+}
 
 /** Each candidate against the changed build, best DPS first; `index` is its position in the request. */
 function compareReport(after: CharacterStats, names: Array<{ slot: string; name: string }>, compared: NonNullable<RawWhatIf["compared"]>) {
@@ -124,6 +610,370 @@ export function whatIfWarnings(b: CharacterStats, a: CharacterStats): string[] {
   if (typeof a.SpiritUnreserved === "number" && a.SpiritUnreserved < 0) w.push(`Spirit over-reserved by ${-a.SpiritUnreserved}: some skills would turn off.`);
   if (typeof a.Life === "number" && typeof b.Life === "number" && a.Life < b.Life * 0.9) w.push(`Maximum life falls ${Math.round((1 - a.Life / b.Life) * 100)}%.`);
   return w;
+}
+
+const KNOWN_SOCKET_BOUND_RUNES: readonly string[] = [
+  "Astrid's Creativity",
+  "Serle's Triumph",
+  "Aldur's Legacy",
+  "Legacy of Lifesprig Rune",
+  "Legacy of Eyes of the Runefather",
+  "Legacy of Greymake",
+  "Raven-Touched Shard",
+  "Cadigan's Epiphany",
+  "Uhtred's Sidereus",
+  "Kolr's Hunt",
+  "Vorana's Carnage",
+  "Thrud's Might",
+  "Medved's Tending",
+  "Katla's Gloom",
+];
+
+const CAN_ROLL_MOD_RE = /^Can roll .+ modifiers$/i;
+const BONDED_MOD_LINE_RE = /^\s*(?:\{[^}]*\}\s*)*Bonded:\s*/i;
+const META_GEM_NAME_RE =
+  /\b(?:cast\s+on\s+|cast\s+when\s+|(?:elemental|barrier|reaper'?s)\s+invocation\b|spellslinger\b|blasphemy\b)/i;
+
+let canRollRuneMapCache: Map<string, string> | null = null;
+let knownSocketBoundMapCache: Map<string, string> | null = null;
+
+function normalizeRuneKey(raw: string): string {
+  return raw
+    .replace(/<ModRange\b[^>]*\/?>/gi, "")
+    .replace(/\{[^}]*\}/g, "")
+    .replace(/^Rune:\s*/i, "")
+    .replace(/\s*\([^)]*(?:crafted mods?|rune|implicit|enchant|fractured|desecrated)\)\s*$/i, "")
+    .toLowerCase()
+    .replace(/['’]/g, "'")
+    .replace(/[\s-]+/g, " ")
+    .trim();
+}
+
+function getCanRollSocketBoundRuneMap(): Map<string, string> {
+  if (canRollRuneMapCache) return canRollRuneMapCache;
+  const map = new Map<string, string>();
+  try {
+    const filePath = resolveDataPath("gamedb-1.0.json.gz");
+    if (existsSync(filePath)) {
+      const parsed = JSON.parse(gunzipSync(readFileSync(filePath)).toString("utf8")) as {
+        mods_extended?: Array<{ source?: string; name?: string; text?: string }>;
+      };
+      for (const entry of parsed.mods_extended ?? []) {
+        if (entry?.source !== "rune") continue;
+        const text = typeof entry.text === "string" ? entry.text.trim() : "";
+        const name = typeof entry.name === "string" ? entry.name.trim() : "";
+        if (!text || !name || !CAN_ROLL_MOD_RE.test(text)) continue;
+        map.set(normalizeRuneKey(text), name);
+      }
+    }
+  } catch {
+    // Graceful fallback when gamedb pack is unavailable.
+  }
+  canRollRuneMapCache = map;
+  return map;
+}
+
+function getKnownSocketBoundMap(): Map<string, string> {
+  if (knownSocketBoundMapCache) return knownSocketBoundMapCache;
+  const map = new Map<string, string>();
+  for (const name of KNOWN_SOCKET_BOUND_RUNES) {
+    map.set(normalizeRuneKey(name), name);
+  }
+  for (const name of getCanRollSocketBoundRuneMap().values()) {
+    map.set(normalizeRuneKey(name), name);
+  }
+  knownSocketBoundMapCache = map;
+  return map;
+}
+
+function matchLocalSocketBoundRune(rawName: string): string | null {
+  const display = rawName
+    .replace(/<ModRange\b[^>]*\/?>/gi, "")
+    .replace(/\{[^}]*\}/g, "")
+    .replace(/^Rune:\s*/i, "")
+    .replace(/\s*\([^)]*(?:crafted mods?|rune)\)\s*$/i, "")
+    .trim();
+  const key = normalizeRuneKey(display);
+  if (!key) return null;
+  const map = getKnownSocketBoundMap();
+  const direct = map.get(key);
+  if (direct) return direct;
+  const noApos = key.replace(/'/g, "");
+  for (const [k, canonical] of map.entries()) {
+    if (k.replace(/'/g, "") === noApos) return canonical;
+  }
+  if (/^legacy of\s+/i.test(display) || /\bof aldur$/i.test(display)) {
+    return display;
+  }
+  return null;
+}
+
+function stripModTagsForScan(line: string): string {
+  return line
+    .replace(/<ModRange\b[^>]*\/?>/gi, "")
+    .replace(/\{[^}]*\}/g, "")
+    .replace(/\s*\((?:rune|implicit|enchant|fractured|desecrated|crafted)\)\s*$/i, "")
+    .trim();
+}
+
+/** Detect socket-bound runes and socket-count discrepancies on simulated `equip_item` gear. */
+export function whatIfSocketBoundWarnings(changes: WhatIfChange[]): string[] {
+  const warnings: string[] = [];
+  const canRollMap = getCanRollSocketBoundRuneMap();
+
+  for (const ch of changes) {
+    if (ch.type !== "equip_item") continue;
+    const text = ch.item_text?.trim() || (ch.trade_item ? tradeItemText(ch.trade_item) : "");
+    if (!text) continue;
+
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let declaredSockets: number | null = null;
+    const runeLines: string[] = [];
+    const boundByKey = new Map<string, { name: string; evidence: string; viaModLine: boolean }>();
+
+    for (const line of lines) {
+      const sockMatch = line.match(/^Sockets:\s*(.+)$/i);
+      if (sockMatch) {
+        const tokens = sockMatch[1]!.match(/[SRGBWA]/gi);
+        declaredSockets = tokens ? tokens.length : 0;
+        continue;
+      }
+      const runeMatch = line.match(/^Rune:\s*(.+)$/i);
+      if (runeMatch) {
+        const r = runeMatch[1]!.trim();
+        if (r) runeLines.push(r);
+        continue;
+      }
+      const cleaned = stripModTagsForScan(line);
+      if (!CAN_ROLL_MOD_RE.test(cleaned)) continue;
+      // Grasping Mail base implicit "Can roll Ring Modifiers" is NOT a socket-bound rune.
+      if (/^can roll ring modifiers$/i.test(cleaned)) continue;
+      const mapped = canRollMap.get(normalizeRuneKey(cleaned));
+      if (mapped) {
+        const key = normalizeRuneKey(mapped);
+        boundByKey.set(key, { name: mapped, evidence: cleaned, viaModLine: true });
+      } else if (/\{rune\}|\(rune\)/i.test(line)) {
+        const key = `mod:${normalizeRuneKey(cleaned)}`;
+        boundByKey.set(key, { name: "socket-bound rune", evidence: cleaned, viaModLine: true });
+      }
+    }
+
+    let otherRuneCount = 0;
+    for (const r of runeLines) {
+      const boundName = matchLocalSocketBoundRune(r);
+      if (boundName) {
+        const key = normalizeRuneKey(boundName);
+        if (!boundByKey.has(key)) {
+          boundByKey.set(key, { name: boundName, evidence: r, viaModLine: false });
+        }
+      } else {
+        otherRuneCount += 1;
+      }
+    }
+
+    const boundList = [...boundByKey.values()];
+    for (const b of boundList) {
+      if (b.viaModLine) {
+        warnings.push(
+          `Socket-bound rune on ${ch.slot} (${b.name} — "${b.evidence}"): permanently locks 1 socket and cannot be replaced.`,
+        );
+      } else {
+        warnings.push(
+          `Socket-bound rune on ${ch.slot} (${b.name}): permanently locks 1 socket and cannot be replaced.`,
+        );
+      }
+    }
+
+    if (declaredSockets !== null && boundList.length > 0 && otherRuneCount > declaredSockets - boundList.length) {
+      const requiredTotal = otherRuneCount + boundList.length;
+      const names = boundList.map((b) => b.name).join(", ");
+      warnings.push(
+        `Socket-count discrepancy on ${ch.slot}: lists ${declaredSockets} socket(s) with ${otherRuneCount} other rune(s) alongside socket-bound ${names} (requires ${requiredTotal} total sockets).`,
+      );
+    }
+  }
+
+  return warnings;
+}
+
+function isBondedActiveForAscendancy(ascendancy: string | undefined): boolean {
+  return /\bshaman\b/i.test(ascendancy ?? "");
+}
+
+function stripBondedModLinesFromText(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let implicitsIdx = -1;
+  let implicitsCount = -1;
+  let seenAfterImplicits = 0;
+  let removedFromImplicits = 0;
+
+  for (const line of lines) {
+    const impMatch = line.trim().match(/^Implicits:\s*(\d+)$/i);
+    if (impMatch) {
+      implicitsIdx = out.length;
+      implicitsCount = Number(impMatch[1]);
+      seenAfterImplicits = 0;
+      removedFromImplicits = 0;
+      out.push(line);
+      continue;
+    }
+    const inImplicitBlock = implicitsIdx >= 0 && seenAfterImplicits < implicitsCount;
+    if (implicitsIdx >= 0) seenAfterImplicits += 1;
+    if (BONDED_MOD_LINE_RE.test(line)) {
+      if (inImplicitBlock) removedFromImplicits += 1;
+      continue;
+    }
+    out.push(line);
+  }
+
+  if (implicitsIdx >= 0 && removedFromImplicits > 0) {
+    out[implicitsIdx] = `Implicits: ${Math.max(0, implicitsCount - removedFromImplicits)}`;
+  }
+  return out.join("\n");
+}
+
+function filterBondedFromModArray<T extends string | { description?: string }>(
+  mods: T[] | undefined,
+): T[] | undefined {
+  if (!mods) return mods;
+  return mods.filter((m) => {
+    const text = typeof m === "string" ? m : (m?.description ?? "");
+    return !BONDED_MOD_LINE_RE.test(text);
+  });
+}
+
+function sanitizeChangesForBonded(changes: WhatIfChange[], bondedActive: boolean): WhatIfChange[] {
+  if (bondedActive) return changes;
+  return changes.map((ch) => {
+    if (ch.type !== "equip_item") return ch;
+    let next: WhatIfChange = ch;
+    if (ch.item_text && ch.item_text.split(/\r?\n/).some((l) => BONDED_MOD_LINE_RE.test(l))) {
+      next = { ...next, item_text: stripBondedModLinesFromText(ch.item_text) };
+    }
+    if (ch.trade_item) {
+      const ti = ch.trade_item as Record<string, unknown>;
+      const modKeys = ["runeMods", "enchantMods", "implicitMods", "implicits", "explicitMods"] as const;
+      let changed = false;
+      const copy: Record<string, unknown> = { ...ti };
+      for (const k of modKeys) {
+        const arr = copy[k];
+        if (!Array.isArray(arr)) continue;
+        const filtered = filterBondedFromModArray(arr as Array<string | { description?: string }>);
+        if (filtered && filtered.length !== arr.length) {
+          copy[k] = filtered;
+          changed = true;
+        }
+      }
+      if (changed) {
+        next = { ...next, trade_item: copy as TradeItem | SearchListingItem };
+      }
+    }
+    return next;
+  });
+}
+
+function sanitizeRawWarningsForBonded(warnings: readonly string[], bondedActive: boolean): string[] {
+  if (bondedActive) return [...warnings];
+  return warnings.filter((w) => {
+    if (!/\bBonded:/i.test(w)) return true;
+    return /\b(?:inactive|not active|shaman|canusebonded\s*=\s*false)\b/i.test(w);
+  });
+}
+
+function normalizeGemMatchName(name: string): string {
+  return name
+    .trim()
+    .replace(/\s+support$/i, "")
+    .toLowerCase();
+}
+
+function isMalformedGemId(name: string): boolean {
+  const trimmed = name.trim();
+  return /[/\\]/.test(trimmed) || /^(?:SkillGem|SupportGem)[A-Z]/.test(trimmed);
+}
+
+function matchBuildSkillGroups(build: ParsedPobBuild, groupRef?: string | number) {
+  if (groupRef === undefined) return build.skillGroups;
+  if (typeof groupRef === "number") {
+    const g = build.skillGroups[groupRef - 1];
+    return g ? [g] : [];
+  }
+  const lower = groupRef.trim().toLowerCase();
+  return build.skillGroups.filter(
+    (g) =>
+      g.label.trim().toLowerCase() === lower ||
+      g.gems.some((gm) => !gm.isSupport && gm.name.trim().toLowerCase() === lower),
+  );
+}
+
+/** Guard against silently dropped gem add/swap mutations (e.g. malformed gemId or unmatched gem name). */
+function whatIfGemMutationWarnings(
+  changes: WhatIfChange[],
+  preBuild: ParsedPobBuild,
+  raw: RawWhatIf,
+  hasRealPostXml: boolean,
+  postBuild: ParsedPobBuild,
+): string[] {
+  const warnings: string[] = [];
+  const hasRealAfterSkills = Array.isArray(raw.after?.skills) && raw.after.skills.length > 0;
+
+  for (const ch of changes) {
+    if (ch.type !== "gem" || (ch.action !== "add" && ch.action !== "swap")) continue;
+    const target = (ch.with ?? ch.gem ?? "").trim();
+    if (!target) continue;
+
+    if (isMalformedGemId(target)) {
+      warnings.push(
+        `Gem ${ch.action} "${target}" looks like an internal gemId path rather than a display gem name; Path of Building may silently drop it. Use the exact display gem name (e.g. "Comet", "Martial Tempo Support").`,
+      );
+    }
+
+    if (ch.group !== undefined && matchBuildSkillGroups(preBuild, ch.group).length === 0) {
+      warnings.push(
+        `Gem ${ch.action} "${target}": skill group "${String(ch.group)}" was not found in the build.`,
+      );
+      continue;
+    }
+
+    if (ch.action === "swap" && ch.gem) {
+      const oldNorm = normalizeGemMatchName(ch.gem);
+      const scopedPre = matchBuildSkillGroups(preBuild, ch.group);
+      const existed = scopedPre.some((g) => g.gems.some((gm) => normalizeGemMatchName(gm.name) === oldNorm));
+      if (!existed) {
+        warnings.push(
+          `Gem swap: existing gem "${ch.gem}" was not found in ${ch.group !== undefined ? `skill group "${String(ch.group)}"` : "the build"}; the swap may have been ignored.`,
+        );
+        continue;
+      }
+    }
+
+    const normTarget = normalizeGemMatchName(target);
+    if (hasRealPostXml) {
+      const scopedPost = matchBuildSkillGroups(postBuild, ch.group);
+      const present = scopedPost.some((g) =>
+        g.gems.some((gm) => normalizeGemMatchName(gm.name) === normTarget),
+      );
+      if (!present) {
+        warnings.push(
+          `Gem ${ch.action} "${target}" did not appear in post-simulation skill groups (the engine may have failed to match or load it and dropped it silently). Verify exact gem name spelling.`,
+        );
+      }
+    } else if (hasRealAfterSkills && !/\bsupport$/i.test(target)) {
+      const present = raw.after.skills.some(
+        (s) =>
+          normalizeGemMatchName(s.skill ?? "") === normTarget ||
+          normalizeGemMatchName(s.label ?? "") === normTarget,
+      );
+      if (!present) {
+        warnings.push(
+          `Gem ${ch.action} "${target}" did not appear in post-simulation active skills (the engine may have failed to match or load it and dropped it silently). Verify exact gem name spelling.`,
+        );
+      }
+    }
+  }
+
+  return warnings;
 }
 
 /** Context-aware warnings for gear swaps that headline DPS/EHP deltas hide (Unset Ring skill slots, Herald of Thunder flat Lightning). */
@@ -192,9 +1042,18 @@ export function buildWhatIfReport(raw: RawWhatIf, character: Character, changes:
   const b = raw.before.stats, a = raw.after.stats;
   const mainBefore = raw.before.skills.find((s) => s.main), mainAfter = raw.after.skills.find((s) => s.main);
   const afterByIdx = new Map(raw.after.skills.map((s) => [s.index, s]));
+  const bonded_active = isBondedActiveForAscendancy(character.ascendancy);
+  const sanitizedChanges = sanitizeChangesForBonded(changes, bonded_active);
+  const warnings = [
+    ...whatIfWarnings(b, a),
+    ...whatIfGearChangeWarnings(character, sanitizedChanges),
+    ...whatIfSocketBoundWarnings(sanitizedChanges),
+    ...sanitizeRawWarningsForBonded(raw.warnings ?? [], bonded_active),
+  ];
   return {
     character: { className: character.className, ascendancy: character.ascendancy, level: character.level, mainSkill: character.mainSkill, source: character.source },
-    changes_applied: changes,
+    bonded_active,
+    changes_applied: sanitizedChanges,
     dps: {
       main_skill: { skill: mainAfter?.skill ?? mainBefore?.skill ?? raw.main_skill ?? character.mainSkill, ...diff(b.CombinedDPS, a.CombinedDPS) },
       full_dps: diff(b.FullDPS, a.FullDPS),
@@ -205,7 +1064,7 @@ export function buildWhatIfReport(raw: RawWhatIf, character: Character, changes:
     resistances: Object.fromEntries(RES.map((r) => [r.toLowerCase(), diff(b[`${r}Resist` as keyof CharacterStats], a[`${r}Resist` as keyof CharacterStats])])),
     attributes: Object.fromEntries((["Str", "Dex", "Int"] as const).map((k) => [k.toLowerCase(), { have: diff(b[k], a[k]), required: diff(b[`Req${k}` as keyof CharacterStats], a[`Req${k}` as keyof CharacterStats]), met_after: typeof a[k] === "number" && typeof a[`Req${k}` as keyof CharacterStats] === "number" ? (a[k] as number) >= (a[`Req${k}` as keyof CharacterStats] as number) : null }])),
     max_hit_taken: Object.fromEntries(HITS.map((t) => [t.toLowerCase(), diff(b[`${t}MaximumHitTaken` as keyof CharacterStats], a[`${t}MaximumHitTaken` as keyof CharacterStats])])),
-    warnings: [...whatIfWarnings(b, a), ...whatIfGearChangeWarnings(character, changes), ...(raw.warnings ?? [])],
+    warnings,
   };
 }
 
@@ -223,6 +1082,11 @@ export interface RunWhatIfOptions extends ImportOptions {
   platform?: NodeJS.Platform;
   /** Optional user/character constraints checked by diffBuildInvariants on every what-if result. */
   constraints?: BuildConstraints;
+  /**
+   * Evaluate up to 4 enabled active skill groups across weapon sets and attach `multi_ws_summary`.
+   * Defaults to auto: enabled automatically when enabled active skills span multiple weapon sets.
+   */
+  evaluateAllActiveSkills?: boolean;
 }
 
 function parseProjectedItemText(slot: string, text: string): PobItemSlot {
@@ -286,6 +1150,13 @@ function projectChangesForInvariants(preBuild: ParsedPobBuild, changes: WhatIfCh
     weaponSet1NodeIds: preBuild.weaponSet1NodeIds ? [...preBuild.weaponSet1NodeIds] : undefined,
     weaponSet2NodeIds: preBuild.weaponSet2NodeIds ? [...preBuild.weaponSet2NodeIds] : undefined,
     weaponSet3NodeIds: preBuild.weaponSet3NodeIds ? [...preBuild.weaponSet3NodeIds] : undefined,
+    jewels: preBuild.jewels
+      ? preBuild.jewels.map((j) => ({
+          ...j,
+          implicits: [...j.implicits],
+          explicits: [...j.explicits],
+        }))
+      : undefined,
   };
 
   const matchGroup = (groupRef?: string | number) => {
@@ -314,6 +1185,32 @@ function projectChangesForInvariants(preBuild: ParsedPobBuild, changes: WhatIfCh
         } else {
           next.items.push(parsedItem);
         }
+        break;
+      }
+      case "socket_jewel": {
+        const text = ch.item_text?.trim() || (ch.trade_item ? tradeItemText(ch.trade_item) : "");
+        if (!text) break;
+        const parsedItem = parseProjectedItemText(`Jewel ${ch.node_id}`, text);
+        const jewelEntry = {
+          nodeId: ch.node_id,
+          itemId: `projected-${ch.node_id}`,
+          name: parsedItem.name,
+          base: parsedItem.base,
+          rarity: parsedItem.rarity,
+          ilvl: 0,
+          corrupted: /\bcorrupted\b/i.test(text),
+          implicits: parsedItem.implicits ?? [],
+          explicits: parsedItem.explicits ?? [],
+          raw: text,
+        };
+        const jewels = next.jewels ?? [];
+        const jIdx = jewels.findIndex((j) => j.nodeId === ch.node_id);
+        if (jIdx >= 0) {
+          jewels[jIdx] = jewelEntry;
+        } else {
+          jewels.push(jewelEntry);
+        }
+        next.jewels = jewels;
         break;
       }
       case "gem": {
@@ -419,7 +1316,9 @@ export async function runWhatIf(input: string, changes: WhatIfChange[], opts: Ru
     }
     validateLocalPobSaveName(opts.saveAs!);
   }
+  const hasGemAddOrSwap = changes.some((c) => c.type === "gem" && (c.action === "add" || c.action === "swap"));
   const exportXml = wantExportCode || hasSaveAs;
+  const requestXml = exportXml || hasGemAddOrSwap;
   const engineChanges = toEngineChanges(changes);
   if ((opts.compare?.length ?? 0) > MAX_COMPARE) throw new Error(`compare: at most ${MAX_COMPARE} items per call`);
   const compare = opts.compare?.map((c, i) => {
@@ -443,7 +1342,7 @@ export async function runWhatIf(input: string, changes: WhatIfChange[], opts: Ru
       skipSkillDps,
       ...(opts.activeWeaponSet !== undefined ? { activeWeaponSet: opts.activeWeaponSet } : {}),
       ...(normalizedMainSkill !== undefined ? { mainSkill: normalizedMainSkill } : {}),
-      ...(exportXml ? { exportXml: true } : {}),
+      ...(requestXml ? { exportXml: true } : {}),
     },
     { env: opts.env, fetchImpl: opts.fetchImpl },
   );
@@ -494,12 +1393,30 @@ export async function runWhatIf(input: string, changes: WhatIfChange[], opts: Ru
   const saved = character.computed?.stats.CombinedDPS, now = raw.before.stats.CombinedDPS;
   if (!switchedWeaponSet && !switchedMainSkill && saved && now !== undefined && Math.abs(now - saved) / saved > 0.05) report.warnings.push(`Engine baseline DPS (${Math.round(now)}) differs ${Math.round((Math.abs(now - saved) / saved) * 100)}% from the DPS saved in the PoB export (${Math.round(saved)}): the engine's PoB version/tree differs from the exporter's, or config differs. Trust deltas more than absolutes.`);
   const preBuild = parsePobBuild(build.xml);
+  const hasRealPostXml = typeof raw.xml === "string" && raw.xml.trim().length > 0;
   const postBuild =
-    typeof raw.xml === "string" && raw.xml.trim()
-      ? parsePobBuild(raw.xml)
+    hasRealPostXml
+      ? parsePobBuild(raw.xml!)
       : changes.length > 0
         ? projectChangesForInvariants(preBuild, changes)
         : preBuild;
+  const gemMutationWarnings = whatIfGemMutationWarnings(changes, preBuild, raw, hasRealPostXml, postBuild);
+  if (gemMutationWarnings.length > 0) {
+    report.warnings.push(...gemMutationWarnings);
+  }
+  const hasSlotCapWarning = report.warnings.some((w) => /skill\s*slots?|9[- ]?(?:group|skill|gem)/i.test(w));
+  const hasItemGrantedOrMetaGem = character.skills.some(
+    (s) =>
+      s.enabled &&
+      (/^Item:/i.test((s.source ?? "").trim()) ||
+        META_GEM_NAME_RE.test(s.label ?? "") ||
+        s.gems.some((g) => g.enabled && !g.support && META_GEM_NAME_RE.test(g.name))),
+  );
+  if (hasSlotCapWarning && hasItemGrantedOrMetaGem) {
+    report.warnings.push(
+      'Note: Item-granted skills (source "Item:...") and Tree-granted skills do not consume the 9 base gem skill slots, and meta-gems (e.g. Cast on ..., Invocation, Blasphemy) share one skill group with their socketed triggered skills.',
+    );
+  }
   const beforeInvariants = extractBuildInvariants(preBuild, raw.before.stats as Record<string, number>);
   const afterInvariants = extractBuildInvariants(postBuild, raw.after.stats as Record<string, number>);
   const invariant_regressions: InvariantRegression[] = diffBuildInvariants(
@@ -507,6 +1424,93 @@ export async function runWhatIf(input: string, changes: WhatIfChange[], opts: Ru
     afterInvariants,
     opts.constraints,
   );
+  // Multi-weapon-set / multi-skill full-build simulation gate (reuses the single LuaJIT session).
+  const multiTargets =
+    opts.evaluateAllActiveSkills === false
+      ? []
+      : selectMultiWsTargets(postBuild, raw, character, opts);
+  const declaredWeaponSets = new Set(
+    multiTargets
+      .map((t) => t.declared_weapon_set)
+      .filter((ws): ws is 1 | 2 => ws === 1 || ws === 2),
+  );
+  const shouldRunMultiWs =
+    opts.evaluateAllActiveSkills === true
+      ? multiTargets.length >= 1
+      : opts.evaluateAllActiveSkills === undefined && declaredWeaponSets.size >= 2;
+  let multi_ws_summary: MultiWsSkillSummary[] | undefined;
+  if (shouldRunMultiWs) {
+    multi_ws_summary = [];
+    for (const target of multiTargets) {
+      if (target.isPrimary) {
+        multi_ws_summary.push(
+          summarizeMultiWsPair(
+            target,
+            raw.before.stats as ExtendedStats,
+            raw.after.stats as ExtendedStats,
+          ),
+        );
+        continue;
+      }
+      try {
+        const subRaw = await runOp<RawWhatIf>(
+          "whatif",
+          build.xml,
+          {
+            changes: engineChanges,
+            skipSkillDps: true,
+            activeWeaponSet: target.weapon_set,
+            mainSkill: target.skillRef,
+          },
+          { env: opts.env, fetchImpl: opts.fetchImpl },
+        );
+        const summary = summarizeMultiWsPair(
+          target,
+          subRaw.before.stats as ExtendedStats,
+          subRaw.after.stats as ExtendedStats,
+        );
+        multi_ws_summary.push(summary);
+        if (summary.self_drain_alert) {
+          const detail = summary.alerts?.find((m) => /self-drain/i.test(m)) ?? "net sustain turned negative";
+          invariant_regressions.push({
+            id: "breaks_self_sustain",
+            severity: "error",
+            category: "sustain",
+            message: `[WS${summary.weapon_set} · ${summary.skill}] ${detail}.`,
+            fix: `Reduce Life/Mana cost multipliers or add Leech/Regen covering ${summary.skill} on Weapon Set ${summary.weapon_set}.`,
+          });
+        }
+        if (summary.exposure_alert) {
+          const detail = summary.alerts?.find((m) => /Exposure/i.test(m)) ?? "uncapped resistance dropped below Exposure threshold";
+          invariant_regressions.push({
+            id: "breaks_exposure_overcap",
+            severity: "error",
+            category: "overcap",
+            message: `[WS${summary.weapon_set} · ${summary.skill}] ${detail}.`,
+            fix: `Restore elemental resistance overcap (+${POE2_EXPOSURE_PENALTY_PCT}% above cap) on Weapon Set ${summary.weapon_set} for ${summary.skill}.`,
+          });
+        }
+      } catch (err) {
+        if (err instanceof NoEngineError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        multi_ws_summary.push({
+          skill: target.skill,
+          weapon_set: target.weapon_set,
+          dps: null,
+          ehp: null,
+          armour: null,
+          worst_exposed_res_pct: null,
+          net_life_sustain_per_sec: null,
+          net_mana_sustain_per_sec: null,
+          self_drain_alert: false,
+          self_drain_active: false,
+          exposure_alert: false,
+          exposure_under_cap: false,
+          error: msg.slice(0, 200),
+        });
+      }
+    }
+  }
   const invariants_passed = !invariant_regressions.some((r) => r.severity === "error");
   const build_health = verifyPobBuildInvariants(postBuild, raw.after.stats as Record<string, number>);
   return {
@@ -514,6 +1518,7 @@ export async function runWhatIf(input: string, changes: WhatIfChange[], opts: Ru
     build_health,
     invariants_passed,
     invariant_regressions,
+    ...(multi_ws_summary ? { multi_ws_summary } : {}),
     ...(typeof raw.active_weapon_set === "number" ? { active_weapon_set: raw.active_weapon_set } : {}),
     ...(typeof raw.main_socket_group === "number" ? { main_socket_group: raw.main_socket_group } : {}),
     ...(exportedCode !== undefined ? { export_code: exportedCode } : {}),

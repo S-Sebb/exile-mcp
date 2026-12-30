@@ -1,15 +1,16 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, extname, join, resolve } from "node:path";
 import { NoEngineError, runWhatIf } from "../character/whatif.js";
+import { resolveRepoPath } from "../paths.js";
 import { adviseMidCraft, type ClassifiedModEntry, type MidCraftResultWithClassifiedMods } from "../crafting/midcraft.js";
 import { MAX_ITEM_TEXT_BYTES, parsePoe2Item, type ParsedPoe2ItemWithCatalyst } from "../crafting/parser.js";
 import { resolveBundledModPool } from "../data/pools.js";
 import { loadLiveCalibrationProfile, recordLiveCalibrationObservation } from "../economy/calibration.js";
 import { priceItemWithComps, type CompPriceResult } from "../economy/compPricing.js";
+import { writeFileAtomicSync } from "../fs/atomicWrite.js";
 import { isTabletItem, isWaystoneItem } from "../economy/endgamePricing.js";
 import { pricePoe2Item, type LeaguePricingStage, type PricingCalibrationProfile, type ZeroCompPriceEstimate } from "../economy/pricing.js";
 import { EXILE_MCP_VERSION } from "../version.js";
@@ -123,22 +124,15 @@ function savePersistedSessionAtomic(
   preferences: OverlayPreferences,
 ): void {
   if (!persistPath) return;
-  const tmpPath = `${persistPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    mkdirSync(dirname(persistPath), { recursive: true });
     const payload: PersistedOverlaySession = {
       version: 1,
       sessionReports: sessionReports.slice(0, MAX_SESSION_REPORTS),
       preferences: sanitizePersistedPreferences(preferences),
     };
-    writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
-    renameSync(tmpPath, persistPath);
+    writeFileAtomicSync(persistPath, JSON.stringify(payload, null, 2));
   } catch {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup error
-    }
+    // Best-effort session persistence.
   }
 }
 
@@ -382,7 +376,7 @@ function extractToken(req: IncomingMessage, urlObj: URL): string | null {
 function resolveHtmlPath(explicitPath?: string): string {
   if (explicitPath?.trim()) return explicitPath.trim();
   const candidates = [
-    fileURLToPath(new URL("../../apps/overlay/index.html", import.meta.url)),
+    resolveRepoPath("apps", "overlay", "index.html"),
     resolve(process.cwd(), "apps/overlay/index.html"),
   ];
 
@@ -395,7 +389,7 @@ function resolveHtmlPath(explicitPath?: string): string {
 function resolveTabletGridHtmlPath(explicitPath?: string): string {
   if (explicitPath?.trim()) return explicitPath.trim();
   const candidates = [
-    fileURLToPath(new URL("../../apps/overlay/tablet-grid.html", import.meta.url)),
+    resolveRepoPath("apps", "overlay", "tablet-grid.html"),
     resolve(process.cwd(), "apps/overlay/tablet-grid.html"),
   ];
 

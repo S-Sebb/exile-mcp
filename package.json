@@ -95,6 +95,7 @@
     "prepare": "tsc -p .",
     "build": "tsc -p .",
     "typecheck": "tsc -p . --noEmit",
+    "lint": "oxlint src scripts",
     "test": "vitest run",
     "test:unit": "vitest run --exclude src/eval/** --exclude src/real-world-e2e.test.ts --exclude src/crafting/fracture-lineage.test.ts --exclude src/mcp/mcp.test.ts",
     "test:e2e": "vitest run src/eval src/real-world-e2e.test.ts src/crafting/fracture-lineage.test.ts src/mcp/mcp.test.ts",
@@ -110,6 +111,7 @@
     "audit:catalog": "node scripts/audit-live-catalog.mjs",
     "audit:catalog:live": "node scripts/audit-live-catalog.mjs --live --write",
     "build:gamedata-db": "node scripts/build-gamedata-db.mjs",
+    "build:bundle": "node scripts/bundle-runtime.mjs",
     "build:mcpb": "node scripts/build-mcpb.mjs",
     "build:desktop": "node scripts/build-desktop-bundle.mjs",
     "build:desktop:sea": "node scripts/build-desktop-bundle.mjs --sea",
@@ -120,11 +122,19 @@
   },
   "devDependencies": {
     "@types/node": "^26",
+    "@types/semver": "^7.8.0",
+    "esbuild": "^0.28.2",
+    "fast-check": "^5.0.1",
+    "oxlint": "^1.100.0",
     "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
   "dependencies": {
+    "minisearch": "^7.3.0",
     "re2js": "^2.13.1",
+    "semver": "^7.8.6",
+    "txml": "^6.0.4",
+    "yalps": "^0.6.4",
     "zod": "^4.6.7"
   }
 }

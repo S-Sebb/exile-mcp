@@ -16,13 +16,16 @@ import {
   DEFAULT_POE2_LEAGUE,
   estimateTrade2QueryComplexity,
   extractStatValueFromTemplate,
+  getGeneratedTrade2StatsSummary,
   getTrade2SkillLevelCap,
+  getTrade2StatDomains,
   registerTrade2AllocateStats,
   registerTrade2DynamicStats,
   resolveTrade2Category,
   resolveTrade2Sort,
   resolveTrade2StatId,
   resolveTradeLeague,
+  searchBundledTrade2Stats,
 } from "./url.js";
 import { buildDirectItemTradeUrl } from "./itemUrl.js";
 import { clearTrade2SearchCache, resetTrade2RateLimitState, searchTrade2 } from "./search.js";
@@ -893,6 +896,7 @@ describe("pricing 1.0.0 rules, synergy buckets, and legacy warnings", () => {
       {
         input: "abyssal depths",
         id: "explicit.stat_2722831300",
+        availableDomains: ["explicit"],
         text: "Abysses in Map have #% increased chance to lead to an Abyssal Depths",
         matchType: "alias",
         min: 18,
@@ -938,6 +942,7 @@ describe("pricing 1.0.0 rules, synergy buckets, and legacy warnings", () => {
     const rawLocal = resolveTrade2StatId("explicit.stat_2375316951");
     expect(rawLocal).toEqual({
       id: "explicit.stat_2375316951",
+      availableDomains: ["explicit", "fractured", "crafted", "desecrated"],
       text: "#% increased Critical Hit Chance",
       matchType: "id",
     });
@@ -1882,6 +1887,314 @@ describe("extractStatValueFromTemplate, twin stat IDs, loose-match guards, and s
     };
     expect(payload.query.stats[0]?.filters).toEqual([
       { id: "explicit.stat_1604736568", value: { min: 2 } },
+    ]);
+  });
+
+  it("resolves verified Tablet stat IDs and labels without a live /data/stats fetch", () => {
+    expect(resolveTrade2StatId("explicit.stat_3793155082")?.id).toBe("explicit.stat_3793155082");
+    expect(resolveTrade2StatId("Map has #% increased number of Rare Monsters")?.id).toBe("explicit.stat_3793155082");
+    expect(resolveTrade2StatId("explicit.stat_3836551197")?.id).toBe("explicit.stat_3836551197");
+    expect(resolveTrade2StatId("#% increased Stack size of Simulacrum Splinters found in Map")?.id).toBe(
+      "explicit.stat_3836551197",
+    );
+    expect(resolveTrade2StatId("#% increased Stack size of Simulacrum Splinters found in Area")?.id).toBe(
+      "explicit.stat_3836551197",
+    );
+    expect(resolveTrade2StatId("pseudo.pseudo_number_of_uses_remaining")?.id).toBe(
+      "pseudo.pseudo_number_of_uses_remaining",
+    );
+    expect(resolveTrade2StatId("# uses remaining (Tablets)")?.id).toBe("pseudo.pseudo_number_of_uses_remaining");
+
+    const urlRes = buildTrade2SearchUrl({
+      stats: [
+        { id: "explicit.stat_3793155082", min: 20 },
+        { id: "explicit.stat_3836551197", min: 15 },
+        { id: "pseudo.pseudo_number_of_uses_remaining", min: 3 },
+      ],
+    });
+    expect(urlRes.unresolved_stats).toBeUndefined();
+    expect(urlRes.warnings).toBeUndefined();
+    const payload = urlRes.query as {
+      query: { stats: Array<{ filters: Array<{ id: string; value?: { min?: number } }> }> };
+    };
+    expect(payload.query.stats[0]?.filters).toEqual([
+      { id: "explicit.stat_3793155082", value: { min: 20 } },
+      { id: "explicit.stat_3836551197", value: { min: 15 } },
+      { id: "pseudo.pseudo_number_of_uses_remaining", value: { min: 3 } },
+    ]);
+  });
+
+  it("rejects malformed pipe-suffixed values on non-option dynamic stat IDs (e.g. explicit.stat_3299347043|100)", () => {
+    registerTrade2DynamicStats([
+      { id: "explicit.stat_3299347043", text: "+# to maximum Life" },
+    ]);
+    try {
+      expect(resolveTrade2StatId("explicit.stat_3299347043|100")).toBeNull();
+      const urlRes = buildTrade2SearchUrl({
+        stats: ["explicit.stat_3299347043|100"],
+      });
+      expect(urlRes.unresolved_stats).toEqual(["explicit.stat_3299347043|100"]);
+    } finally {
+      clearTrade2DynamicStatsRegistry();
+    }
+  });
+
+  it("lazily loads and indexes generated data/trade2-stats-1.0.json.gz across domains, options, and allocates", () => {
+    const summary = getGeneratedTrade2StatsSummary();
+    expect(summary.statCount).toBeGreaterThan(5000);
+    expect(summary.optionCount).toBeGreaterThan(400);
+    expect(summary.allocateCount).toBeGreaterThan(500);
+
+    // Raw ID and exact label for a canonical generated stat outside the old 263-entry table.
+    expect(resolveTrade2StatId("explicit.stat_3299347043")?.id).toBe("explicit.stat_3299347043");
+    expect(resolveTrade2StatId("explicit.stat_3299347043|100")).toBeNull();
+
+    // Generated Allocates <Notable> hashes resolve offline even after clearing dynamic overrides.
+    clearTrade2AllocateStatsRegistry();
+    expect(resolveTrade2StatId("Allocates Barbaric Strength", { category: "accessory.amulet" })?.id).toBe(
+      "enchant.stat_2954116742|50562",
+    );
+    expect(resolveTrade2StatId("Allocates Subterfuge Mask", { category: "jewel" })?.id).toBe(
+      "explicit.stat_2954116742|55193",
+    );
+  });
+
+  it("sync-trade2-stats.mjs normalizes payloads deterministically and separates Allocates hashes", async () => {
+    const modUrl = new URL("../../scripts/sync-trade2-stats.mjs", import.meta.url).href;
+    const mod = (await import(/* @vite-ignore */ modUrl)) as {
+      normalizeTrade2StatsPayload: (
+        payload: unknown,
+        meta?: { source?: string; patch?: string },
+      ) => {
+        version: string;
+        statCount: number;
+        optionCount: number;
+        allocateCount: number;
+        groups: Array<{ id: string; label: string; entries: Array<[string, string]> }>;
+        allocates: Array<[string, string]>;
+      };
+      buildTrade2StatsGzip: (normalized: unknown) => Uint8Array;
+    };
+
+    const sample = {
+      result: [
+        {
+          id: "explicit",
+          label: "Explicit",
+          entries: [
+            { id: "explicit.stat_3836551197", text: "#% increased Stack size of Simulacrum Splinters found in Map" },
+            { id: "explicit.stat_3836551197", text: "#% increased Stack size of Simulacrum Splinters found in Area" },
+            { id: "explicit.stat_448592698|61", text: "+# to Level of all Ice Shot Skills" },
+            { id: "explicit.stat_2954116742|50562", text: "Allocates Barbaric Strength" },
+          ],
+        },
+        {
+          id: "enchant",
+          label: "Enchant",
+          entries: [{ id: "enchant.stat_2954116742|50562", text: "Allocates Barbaric Strength" }],
+        },
+      ],
+    };
+
+    const a = mod.normalizeTrade2StatsPayload(sample, { source: "test", patch: "1.0.1" });
+    const b = mod.normalizeTrade2StatsPayload(sample, { source: "test", patch: "1.0.1" });
+    expect(a.statCount).toBe(3);
+    expect(a.optionCount).toBe(1);
+    expect(a.allocateCount).toBe(1);
+    expect(a.allocates).toEqual([["50562", "Barbaric Strength"]]);
+    expect(Buffer.from(mod.buildTrade2StatsGzip(a))).toEqual(Buffer.from(mod.buildTrade2StatsGzip(b)));
+  });
+
+  it("indexes all bundled Trade2 domains and exposes offline domain/stat lookup helpers", () => {
+    expect(getTrade2StatDomains("Your Sand Disks are Vampiric")).toEqual(["explicit", "fractured"]);
+    expect(getTrade2StatDomains("fractured.stat_2092597503")).toEqual(["explicit", "fractured"]);
+    expect(getTrade2StatDomains("stat_2092597503")).toEqual(["explicit", "fractured"]);
+    expect(getTrade2StatDomains("#% increased Skill Effect Duration")).toEqual([
+      "explicit",
+      "fractured",
+      "crafted",
+      "desecrated",
+      "enchant",
+      "rune",
+    ]);
+    expect(getTrade2StatDomains("stat_3377888098")).toEqual([
+      "explicit",
+      "fractured",
+      "crafted",
+      "desecrated",
+      "enchant",
+      "rune",
+    ]);
+    expect(getTrade2StatDomains("definitely not a real mod xyz")).toEqual([]);
+
+    const vampiricHits = searchBundledTrade2Stats("Sand Disks", 5);
+    expect(vampiricHits.length).toBeGreaterThanOrEqual(1);
+    expect(vampiricHits[0]).toMatchObject({
+      id: "explicit.stat_2092597503",
+      hash: "stat_2092597503",
+      text: "Your Sand Disks are Vampiric",
+      domains: ["explicit", "fractured"],
+      ids: ["explicit.stat_2092597503", "fractured.stat_2092597503"],
+    });
+
+    const hashHits = searchBundledTrade2Stats("stat_3377888098", 3);
+    expect(hashHits[0]?.id).toBe("explicit.stat_3377888098");
+    expect(hashHits[0]?.domains).toContain("crafted");
+    expect(hashHits[0]?.domains).toContain("desecrated");
+
+    const rVamp = resolveTrade2StatId("Your Sand Disks are Vampiric");
+    expect(rVamp).toMatchObject({
+      id: "explicit.stat_2092597503",
+      text: "Your Sand Disks are Vampiric",
+      availableDomains: ["explicit", "fractured"],
+    });
+    const rDur = resolveTrade2StatId("#% increased Skill Effect Duration");
+    expect(rDur).toMatchObject({
+      id: "explicit.stat_3377888098",
+      text: "#% increased Skill Effect Duration",
+      availableDomains: ["explicit", "fractured", "crafted", "desecrated", "enchant", "rune"],
+    });
+    const rFrac = resolveTrade2StatId("fractured.stat_2092597503");
+    expect(rFrac).toMatchObject({
+      id: "fractured.stat_2092597503",
+      text: "Your Sand Disks are Vampiric",
+      availableDomains: ["explicit", "fractured"],
+    });
+  });
+
+  it("emits multi-domain count(min: 1) OR-groups for flag mods, any_mod_source, include_fractured, and stat_groups while preserving explicit domain pins", () => {
+    // 1. Auto-expansion for unpinned boolean/flag mod existing in fractured.*
+    const vampUrl = buildTrade2SearchUrl({
+      category: "weapon.onesword",
+      stats: ["Your Sand Disks are Vampiric"],
+    });
+    expect(vampUrl.unresolved_stats).toBeUndefined();
+    const vampStats = (vampUrl.query.query as { stats: Array<{ type: string; value?: unknown; filters: unknown[] }> }).stats;
+    expect(vampStats).toEqual([
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_2092597503" },
+          { id: "fractured.stat_2092597503" },
+        ],
+      },
+    ]);
+    expect(vampUrl.resolved_stats?.[0]?.ids).toEqual([
+      "explicit.stat_2092597503",
+      "fractured.stat_2092597503",
+    ]);
+    expect(vampUrl.resolved_stats?.[0]?.availableDomains).toEqual(["explicit", "fractured"]);
+
+    // 2. Explicit opt-out keeps flag mod pinned to explicit.*
+    const vampOptOut = buildTrade2SearchUrl({
+      category: "weapon.onesword",
+      stats: [{ text: "Your Sand Disks are Vampiric", include_fractured: false }],
+    });
+    expect((vampOptOut.query.query as { stats: unknown[] }).stats).toEqual([
+      { type: "and", filters: [{ id: "explicit.stat_2092597503" }] },
+    ]);
+
+    // 3. any_mod_source: true (both per-stat and top-level) expands explicit + fractured + crafted + desecrated
+    const durPerStat = buildTrade2SearchUrl({
+      category: "armour.boots",
+      stats: [{ text: "#% increased Skill Effect Duration", min: 30, any_mod_source: true }],
+    });
+    const durTopLevel = buildTrade2SearchUrl({
+      category: "armour.boots",
+      any_mod_source: true,
+      stats: [{ text: "#% increased Skill Effect Duration", min: 30 }],
+    });
+    const expectedDurGroup = [
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_3377888098", value: { min: 30 } },
+          { id: "fractured.stat_3377888098", value: { min: 30 } },
+          { id: "crafted.stat_3377888098", value: { min: 30 } },
+          { id: "desecrated.stat_3377888098", value: { min: 30 } },
+        ],
+      },
+    ];
+    expect((durPerStat.query.query as { stats: unknown[] }).stats).toEqual(expectedDurGroup);
+    expect((durTopLevel.query.query as { stats: unknown[] }).stats).toEqual(expectedDurGroup);
+
+    // 4. include_fractured: true expands only explicit + fractured
+    const durFrac = buildTrade2SearchUrl({
+      category: "armour.boots",
+      stats: [{ text: "#% increased Skill Effect Duration", min: 30, include_fractured: true }],
+    });
+    expect((durFrac.query.query as { stats: unknown[] }).stats).toEqual([
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_3377888098", value: { min: 30 } },
+          { id: "fractured.stat_3377888098", value: { min: 30 } },
+        ],
+      },
+    ]);
+
+    // 5. Explicit domain override stays pinned even with top-level any_mod_source: true
+    for (const pinned of ["fractured.stat_2092597503", "explicit.stat_2092597503"]) {
+      const res = buildTrade2SearchUrl({ any_mod_source: true, stats: [pinned] });
+      expect((res.query.query as { stats: unknown[] }).stats).toEqual([
+        { type: "and", filters: [{ id: pinned }] },
+      ]);
+    }
+    const tagPinned = buildTrade2SearchUrl({
+      any_mod_source: true,
+      stats: ["Your Sand Disks are Vampiric (fractured)"],
+    });
+    expect((tagPinned.query.query as { stats: unknown[] }).stats).toEqual([
+      { type: "and", filters: [{ id: "fractured.stat_2092597503" }] },
+    ]);
+
+    // 6. Standard numeric mod without any_mod_source stays a single `and` group
+    const lifeRes = buildTrade2SearchUrl({
+      stats: [{ text: "+# to maximum Life", min: 80 }],
+    });
+    expect((lifeRes.query.query as { stats: unknown[] }).stats).toEqual([
+      { type: "and", filters: [{ id: "explicit.stat_3299347043", value: { min: 80 } }] },
+    ]);
+
+    // 7. Explicit stat_groups count(min: 1) preserves multi-domain entries
+    const groupRes = buildTrade2SearchUrl({
+      stat_groups: [
+        {
+          type: "count",
+          value: { min: 1 },
+          filters: ["explicit.stat_2092597503", "fractured.stat_2092597503"],
+        },
+      ],
+    });
+    expect((groupRes.query.query as { stats: unknown[] }).stats).toEqual([
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_2092597503" },
+          { id: "fractured.stat_2092597503" },
+        ],
+      },
+    ]);
+
+    // 8. exclude_stats flattens multi-domain expansion into `not`
+    const exclRes = buildTrade2SearchUrl({
+      any_mod_source: true,
+      exclude_stats: [{ text: "#% increased Skill Effect Duration", min: 30 }],
+    });
+    expect((exclRes.query.query as { stats: unknown[] }).stats).toEqual([
+      {
+        type: "not",
+        filters: [
+          { id: "explicit.stat_3377888098", value: { min: 30 } },
+          { id: "fractured.stat_3377888098", value: { min: 30 } },
+          { id: "crafted.stat_3377888098", value: { min: 30 } },
+          { id: "desecrated.stat_3377888098", value: { min: 30 } },
+        ],
+      },
     ]);
   });
 });

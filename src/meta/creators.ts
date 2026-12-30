@@ -1,10 +1,16 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadBundledBuildsPack, searchIndexedBuilds, type IndexedBuildEntry } from "../data/builds.js";
+import {
+  matchEntitySpecs,
+  POE2_ASCENDANCY_SPECS,
+  POE2_SKILL_SPECS,
+} from "../data/metaEntities.js";
+import { writeFileAtomicSync } from "../fs/atomicWrite.js";
 import { lruGet, lruSet, readResponseJsonWithCap, readResponseTextWithCap } from "../net/httpLimits.js";
 import { EXILE_MCP_BROWSER_USER_AGENT, resolveUserAgent } from "../net/userAgent.js";
 import type { FetcherOptions } from "./fetchers.js";
@@ -231,19 +237,7 @@ export function loadCreatorsRegistry(opts: { dataPath?: string; customPath?: str
 }
 
 function writeCustomCreatorsFile(customPath: string, creators: CreatorSource[]): void {
-  mkdirSync(dirname(customPath), { recursive: true });
-  const tmp = `${customPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify({ creators }, null, 2) + "\n", "utf8");
-    renameSync(tmp, customPath);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // best-effort cleanup
-    }
-    throw err;
-  }
+  writeFileAtomicSync(customPath, JSON.stringify({ creators }, null, 2) + "\n");
 }
 
 function decodeXmlEntities(s: string): string {
@@ -551,85 +545,6 @@ export function removeCustomCreator(
 
 // ── PoE2 1.0 Freshness, Build & Link Extraction ──────────────────────────────
 
-const POE2_ASCENDANCIES = [
-  "Stormweaver",
-  "Chronomancer",
-  "Disciple of Varashta",
-  "Infernalist",
-  "Blood Mage",
-  "Lich",
-  "Deadeye",
-  "Pathfinder",
-  "Titan",
-  "Warbringer",
-  "Smith of Kitava",
-  "Invoker",
-  "Acolyte of Chayula",
-  "Witchhunter",
-  "Gemling Legionnaire",
-  "Tactician",
-  "Amazon",
-  "Ritualist",
-  "Oracle",
-  "Shaman",
-  "Shadow",
-  "Infiltrator",
-  "Assassin",
-  "Duelist",
-  "Master at Arms",
-  "Knight",
-];
-
-const POE2_SKILLS = [
-  "Freezing Trap",
-  "Concussive Trap",
-  "Electrocution Trap",
-  "Cluster Trap",
-  "Shadow Traps",
-  "Lightning Arrow",
-  "Ice Shot",
-  "Gas Arrow",
-  "Explosive Shot",
-  "Shockburst Shards",
-  "Galvanic Shards",
-  "Galvanic Rounds",
-  "Spark",
-  "Arc",
-  "Comet",
-  "Frostbolt",
-  "Fireball",
-  "Detonate Dead",
-  "Essence Drain",
-  "Contagion",
-  "Minion Army",
-  "Skeletal Arsonist",
-  "Skeletal Sniper",
-  "Raise Spectre",
-  "Ice Strike",
-  "Tempest Flurry",
-  "Flicker Strike",
-  "Stampede",
-  "Earthshatter",
-  "Hammer of the Gods",
-  "Lightning Spear",
-  "Tornado",
-  "Volcano",
-  "Whirlwind",
-  "Eviscerate",
-  "Engage",
-  "Sandblast",
-  "Berserk",
-  "Wind Dancer",
-  "Herald of Blood",
-  "Scavenged Plating",
-  "War Banner",
-  "Cyclone",
-  "Charged Slash",
-  "Worldcutter",
-  "Arcane Parry",
-  "Perforate",
-];
-
 const STALE_PRE_1_0_RE =
   /\b(?:0\.[1-5](?:\.\d+)?|dawn\s+of\s+the\s+hunt|third\s+edict|last\s+of\s+the\s+druids|forbidden\s+rites|runes\s+of\s+aldur|fate\s+of\s+the\s+vaal|rise\s+of\s+the\s+abyssal|early\s+access|poe\s*1|3\.2[0-9]|settlers\s+of\s+kalguur|necropolis|phrecia|keepers\s+of\s+the\s+flame)\b/i;
 
@@ -707,34 +622,12 @@ export function extractGuideLinks(text: string): { pobLinks: string[]; guideLink
   return { pobLinks: [...pobSet], guideLinks: [...guideSet] };
 }
 
-const TERM_PATTERN_OVERRIDES: Record<string, RegExp> = {
-  "Master at Arms": /(?:^|[^a-z0-9])master[-\s]+at[-\s]+arms(?:$|[^a-z0-9])/i,
-};
-
 function normalizeSearchText(s: string): string {
   return s
     .toLowerCase()
     .replace(/[-_/]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function matchList(text: string, terms: readonly string[]): string[] {
-  const found: string[] = [];
-  for (const term of terms) {
-    const override = TERM_PATTERN_OVERRIDES[term];
-    if (override) {
-      if (override.test(text)) {
-        found.push(term);
-      }
-      continue;
-    }
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i").test(text)) {
-      found.push(term);
-    }
-  }
-  return found;
 }
 
 /**
@@ -793,8 +686,8 @@ export function parseYoutubeAtomFeed(
     const viewsPerHour = Math.round(views / ageHours);
 
     const text = `${title}\n${description}`;
-    const ascendancies = matchList(text, POE2_ASCENDANCIES);
-    const skills = matchList(text, POE2_SKILLS);
+    const ascendancies = matchEntitySpecs(text, POE2_ASCENDANCY_SPECS);
+    const skills = matchEntitySpecs(text, POE2_SKILL_SPECS);
     const { pobLinks, guideLinks } = extractGuideLinks(text);
     const warnings = WARNING_PATTERNS.filter((w) => w.re.test(text)).map((w) => w.flag);
     const isGuide = pobLinks.length > 0 || guideLinks.length > 0 || GUIDE_TITLE_RE.test(title);

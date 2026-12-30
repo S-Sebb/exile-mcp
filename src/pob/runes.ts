@@ -1,4 +1,6 @@
+import { solve as solveMip, type Model } from "yalps";
 import { loadRunesPack10, type RuneSlotEntry10 } from "../data/gamedata.js";
+import { loadGameDb } from "../data/gamedb.js";
 import { DEFAULT_EX_PER_DIV } from "../economy/divineRate.js";
 import { fetchPoe2ScoutPrices, type FetcherOptions } from "../meta/fetchers.js";
 import { DEFAULT_POE2_LEAGUE } from "../trade/url.js";
@@ -82,13 +84,330 @@ export function canSocketLimitedRune(name: string, alreadySocketedCount: number)
   return alreadySocketedCount < limit;
 }
 
-const STATIC_SOCKET_BOUND_RUNES_LOWER = new Set<string>([
-  "astrid's creativity",
-  "serle's triumph",
-  "aldur's legacy",
-  "legacy of lifesprig rune",
-  "legacy of eyes of the runefather",
-]);
+/** Passive tree node ID for Shaman's Wisdom of the Maji (enables Bonded modifiers on Runes and Idols). */
+export const WISDOM_OF_THE_MAJI_NODE_ID = 42253;
+
+/**
+ * Seed list of permanently socket-bound PoE 2 1.0 runes/augments. Combined lazily with
+ * `data/gamedb-1.0.json.gz` and `data/runes-1.0.json` to form the complete registry.
+ */
+const SOCKET_BOUND_RUNES_SEED: readonly string[] = [
+  "Astrid's Creativity",
+  "Serle's Triumph",
+  "Aldur's Legacy",
+  "Legacy of Lifesprig Rune",
+  "Legacy of Eyes of the Runefather",
+  "Legacy of Greymake",
+  "Raven-Touched Shard",
+];
+
+const SOCKET_BOUND_CAN_ROLL_RE = /^Can roll .+ modifiers$/i;
+const SOCKET_BOUND_LEGACY_RE = /^Legacy of /i;
+const SOCKET_BOUND_ALDUR_RE = /\bof aldur\b|^aldur's legacy$/i;
+const SOCKET_BOUND_SEED_LOWER = new Set(SOCKET_BOUND_RUNES_SEED.map((n) => n.toLowerCase()));
+const SOCKET_BOUND_EXPLICIT_NAMES_RE =
+  /^(?:Astrid's Creativity|Serle's Triumph|Aldur's Legacy|Cadigan's Epiphany|Raven-Touched Shard)$/i;
+const RUNE_MOD_TAG_RE = /\{rune\}|\(rune\)\s*$/i;
+const UNAMBIGUOUS_ATZIRI_STAT_RE = /\bfor each Corrupted Item Equipped$/i;
+
+function normalizeSocketBoundKey(name: string): string {
+  return normalizeSocketedRuneName(name)
+    .toLowerCase()
+    .replace(/['’]/g, "'")
+    .replace(/[\s-]+/g, " ")
+    .trim();
+}
+
+function normalizeRuneModTextKey(modLine: string): string {
+  return modLine
+    .replace(/<ModRange\b[^>]*\/?>/gi, "")
+    .replace(/\{[^}]*\}/g, "")
+    .replace(/\s*\((?:rune|enchant|implicit|augmented|crafted|fractured|desecrated)\)\s*$/gi, "")
+    .replace(/['’]/g, "'")
+    .replace(/\.+$/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isSocketBoundEntryByNameOrText(name: string, text?: string): boolean {
+  if (!name) return false;
+  if (SOCKET_BOUND_SEED_LOWER.has(name.toLowerCase())) return true;
+  if (SOCKET_BOUND_EXPLICIT_NAMES_RE.test(name)) return true;
+  if (SOCKET_BOUND_LEGACY_RE.test(name)) return true;
+  if (SOCKET_BOUND_ALDUR_RE.test(name)) return true;
+  if (text && SOCKET_BOUND_CAN_ROLL_RE.test(text.trim())) return true;
+  return false;
+}
+
+interface SocketBoundRegistry {
+  names: Set<string>;
+  normalizedNames: Map<string, string>;
+  apostropheFreeNames: Map<string, string>;
+  unambiguousModToRune: Map<string, string>;
+  runeTaggedModToRune: Map<string, string>;
+}
+
+let cachedSocketBoundRegistry: SocketBoundRegistry | null = null;
+const customSocketBoundRegistries = new Map<string, SocketBoundRegistry>();
+
+function setUniqueModMapping(
+  map: Map<string, string>,
+  collisions: Set<string>,
+  modKey: string,
+  runeName: string,
+): void {
+  if (!modKey || collisions.has(modKey)) return;
+  const existing = map.get(modKey);
+  if (existing && existing !== runeName) {
+    map.delete(modKey);
+    collisions.add(modKey);
+    return;
+  }
+  map.set(modKey, runeName);
+}
+
+function isGloballyUnambiguousBoundMod(runeName: string, rawText: string): boolean {
+  const clean = rawText.trim();
+  if (!clean) return false;
+  if (SOCKET_BOUND_CAN_ROLL_RE.test(clean)) return true;
+  if (SOCKET_BOUND_EXPLICIT_NAMES_RE.test(runeName) || SOCKET_BOUND_ALDUR_RE.test(runeName)) {
+    return true;
+  }
+  if (UNAMBIGUOUS_ATZIRI_STAT_RE.test(clean)) return true;
+  return false;
+}
+
+function buildSocketBoundRegistry(dataPath?: string): SocketBoundRegistry {
+  const names = new Set<string>(SOCKET_BOUND_RUNES_SEED);
+  const unambiguousModToRune = new Map<string, string>();
+  const unambiguousCollisions = new Set<string>();
+  const runeTaggedModToRune = new Map<string, string>();
+  const runeTaggedCollisions = new Set<string>();
+
+  const registerMod = (runeName: string, text: string) => {
+    const key = normalizeRuneModTextKey(text);
+    if (!key) return;
+    setUniqueModMapping(runeTaggedModToRune, runeTaggedCollisions, key, runeName);
+    if (isGloballyUnambiguousBoundMod(runeName, text)) {
+      setUniqueModMapping(unambiguousModToRune, unambiguousCollisions, key, runeName);
+    }
+  };
+
+  try {
+    const db = loadGameDb(dataPath);
+    for (const entry of db.mods_extended) {
+      if (entry.source !== "rune") continue;
+      const name = entry.name?.trim();
+      if (!name || !isSocketBoundEntryByNameOrText(name, entry.text)) continue;
+      names.add(name);
+      if (entry.text) registerMod(name, entry.text);
+    }
+  } catch {
+    // Fall back to seed + runes pack when gamedb-1.0.json.gz is unavailable.
+  }
+
+  try {
+    const pack = loadRunesPack10(dataPath);
+    for (const [runeName, slotMap] of Object.entries(pack.runes)) {
+      const entries = Object.values(slotMap);
+      const isBound =
+        entries.some((e) => e.isSocketBound) ||
+        entries.some((e) => e.stats.some((s) => isSocketBoundEntryByNameOrText(runeName, s))) ||
+        isSocketBoundEntryByNameOrText(runeName);
+      if (!isBound) continue;
+      names.add(runeName);
+      for (const slotEntry of entries) {
+        for (const statLine of slotEntry.stats) {
+          registerMod(runeName, statLine);
+        }
+      }
+    }
+  } catch {
+    // Fall back to seed + gamedb when runes-1.0.json is unavailable.
+  }
+
+  const normalizedNames = new Map<string, string>();
+  const apostropheFreeNames = new Map<string, string>();
+  for (const canonical of names) {
+    const key = normalizeSocketBoundKey(canonical);
+    if (!normalizedNames.has(key)) normalizedNames.set(key, canonical);
+    const noApos = key.replace(/'/g, "");
+    if (!apostropheFreeNames.has(noApos)) apostropheFreeNames.set(noApos, canonical);
+  }
+
+  return { names, normalizedNames, apostropheFreeNames, unambiguousModToRune, runeTaggedModToRune };
+}
+
+function getSocketBoundRegistry(dataPath?: string): SocketBoundRegistry {
+  if (!dataPath) {
+    if (!cachedSocketBoundRegistry) {
+      cachedSocketBoundRegistry = buildSocketBoundRegistry();
+    }
+    return cachedSocketBoundRegistry;
+  }
+  const existing = customSocketBoundRegistries.get(dataPath);
+  if (existing) return existing;
+  const built = buildSocketBoundRegistry(dataPath);
+  customSocketBoundRegistries.set(dataPath, built);
+  return built;
+}
+
+/**
+ * Single source of truth for permanently socket-bound PoE 2 1.0 runes/augments that
+ * can NEVER be replaced or overwritten once inserted into an item socket.
+ * Lazily populated from `data/gamedb-1.0.json.gz` and `data/runes-1.0.json` combined with
+ * the core seed list.
+ */
+export const SOCKET_BOUND_RUNES: ReadonlySet<string> = new Proxy(new Set<string>(), {
+  get(_target, prop) {
+    const real = getSocketBoundRegistry().names;
+    const value = Reflect.get(real, prop, real);
+    return typeof value === "function" ? value.bind(real) : value;
+  },
+  has(_target, prop) {
+    return Reflect.has(getSocketBoundRegistry().names, prop);
+  },
+});
+
+/**
+ * Returns the canonical socket-bound rune name if `name` matches the unified
+ * `SOCKET_BOUND_RUNES` registry (tolerating missing apostrophes and space/hyphen variants),
+ * otherwise `null`.
+ */
+export function matchSocketBoundRune(name: string, dataPath?: string): string | null {
+  const clean = normalizeSocketedRuneName(name);
+  if (!clean) return null;
+  const registry = getSocketBoundRegistry(dataPath);
+  const key = normalizeSocketBoundKey(clean);
+  const direct = registry.normalizedNames.get(key);
+  if (direct) return direct;
+  // Also tolerate dropped apostrophe (e.g. "Astrids Creativity")
+  return registry.apostropheFreeNames.get(key.replace(/'/g, "")) ?? null;
+}
+
+/**
+ * Maps a pasted or PoB item modifier line (e.g. `"Can roll Chronomancy modifiers"`,
+ * `"{enchant}{rune}Can roll Chronomancy modifiers"`, or `"Can have 1 additional Crafted Modifier (rune)"`)
+ * back to its canonical permanently socket-bound rune name, or `null` if unmatched.
+ * Unambiguous rune-only signatures match even without a `{rune}`/`(rune)` marker;
+ * generic/legacy mod texts require a `{rune}`/`(rune)` marker to prevent false positives.
+ */
+export function matchSocketBoundRuneMod(modLine: string, dataPath?: string): string | null {
+  if (!modLine) return null;
+  const isRuneTagged = RUNE_MOD_TAG_RE.test(modLine);
+  const key = normalizeRuneModTextKey(modLine);
+  if (!key) return null;
+  const registry = getSocketBoundRegistry(dataPath);
+  const unambiguous = registry.unambiguousModToRune.get(key);
+  if (unambiguous) return unambiguous;
+  if (isRuneTagged) {
+    return registry.runeTaggedModToRune.get(key) ?? null;
+  }
+  return null;
+}
+
+export interface SocketBoundDetectionResult {
+  locked_runes: string[];
+  locked_socket_count: number;
+  replaceable_sockets: number;
+}
+
+/**
+ * Detects permanently socket-bound runes on an item from both explicit `runes` names
+ * (`Rune: Uhtred's Sidereus`) and modifier lines (`Can roll Chronomancy modifiers`) across
+ * `runes`, `implicits`, `explicits`, `enchants`, and `raw`.
+ */
+export function detectSocketBoundRunesOnItem(
+  item: {
+    runes?: string[];
+    implicits?: string[];
+    explicits?: string[];
+    enchants?: string[];
+    raw?: string;
+    sockets?: number;
+  },
+  dataPath?: string,
+): SocketBoundDetectionResult {
+  const lockedSet = new Set<string>();
+  const addLocked = (canonical: string | null) => {
+    if (canonical) lockedSet.add(canonical);
+  };
+
+  for (const r of item.runes ?? []) {
+    addLocked(matchSocketBoundRune(r, dataPath));
+  }
+
+  let rawSockCount = 0;
+  if (item.raw) {
+    const sockMatch = item.raw.match(/^Sockets:\s*(.+)$/im);
+    if (sockMatch?.[1]) {
+      rawSockCount = sockMatch[1].trim().split(/[\s-]+/).filter(Boolean).length;
+    }
+    for (const rawLine of item.raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^Rune:\s*/i.test(trimmed)) {
+        addLocked(matchSocketBoundRune(trimmed, dataPath));
+      } else {
+        addLocked(matchSocketBoundRuneMod(trimmed, dataPath));
+      }
+    }
+  }
+
+  for (const line of [...(item.implicits ?? []), ...(item.explicits ?? []), ...(item.enchants ?? [])]) {
+    addLocked(matchSocketBoundRuneMod(line, dataPath));
+  }
+
+  const explicitSockets =
+    typeof item.sockets === "number" && Number.isFinite(item.sockets) ? Math.max(0, Math.floor(item.sockets)) : 0;
+  const totalSockets = Math.max(explicitSockets, rawSockCount, item.runes?.length ?? 0);
+  const locked_runes = [...lockedSet];
+  const locked_socket_count = locked_runes.length;
+  return {
+    locked_runes,
+    locked_socket_count,
+    replaceable_sockets: Math.max(0, totalSockets - locked_socket_count),
+  };
+}
+
+/** True when a modifier line is a `Bonded:` rune/idol bonus (ignoring PoB brace tags). */
+export function isBondedModLine(line: string): boolean {
+  const stripped = line
+    .replace(/<ModRange\b[^>]*\/?>/gi, "")
+    .replace(/\{[^}]*\}/g, "")
+    .trim();
+  return /^\s*Bonded\s*:/i.test(stripped);
+}
+
+const BONDED_GLOBAL_ENABLER_RE = /\bgain\s+the\s+benefits\s+of\s+bonded\s+modifiers\b/i;
+
+/**
+ * True ONLY when `Bonded:` rune/idol modifiers are globally active for the build:
+ * - Shaman ascendancy, OR
+ * - Wisdom of the Maji (node 42253) allocated on the passive tree, OR
+ * - An explicit global `"Gain the benefits of Bonded modifiers"` enabler (excluding
+ *   item-local Fox Idol lines mentioning `"Other Idols"`).
+ * Returns `false` for all other ascendancies (e.g. Master at Arms, Deadeye, etc.).
+ */
+export function isBondedActiveForBuild(
+  build: Pick<ParsedPobBuild, "ascendancy"> &
+    Partial<Pick<ParsedPobBuild, "passiveNodeIds" | "items" | "customMods">>,
+): boolean {
+  if (/\bshaman\b/i.test(build.ascendancy ?? "")) return true;
+  if (build.passiveNodeIds?.includes(WISDOM_OF_THE_MAJI_NODE_ID)) return true;
+  if ((build.customMods ?? []).some((m) => BONDED_GLOBAL_ENABLER_RE.test(m) && !/\bother\s+idols\b/i.test(m))) {
+    return true;
+  }
+  for (const item of build.items ?? []) {
+    if (item.isSwap) continue;
+    const mods = [...(item.implicits ?? []), ...(item.explicits ?? [])];
+    if (mods.some((m) => BONDED_GLOBAL_ENABLER_RE.test(m) && !/\bother\s+idols\b/i.test(m))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * True when a rune/augment is permanently socket-bound in PoE2 1.0 and can NEVER be replaced
@@ -97,22 +416,10 @@ const STATIC_SOCKET_BOUND_RUNES_LOWER = new Set<string>([
 export function isSocketBoundRune(name: string, dataPath?: string): boolean {
   const clean = normalizeSocketedRuneName(name);
   if (!clean) return false;
+  if (matchSocketBoundRune(clean, dataPath) !== null) return true;
   const lower = clean.toLowerCase();
-  if (STATIC_SOCKET_BOUND_RUNES_LOWER.has(lower)) return true;
   if (POE2_RUNES_AND_CORES.some((r) => r.socketBound && r.name.toLowerCase() === lower)) {
     return true;
-  }
-  try {
-    const pack = loadRunesPack10(dataPath);
-    const exact = pack.runes[clean];
-    if (exact && Object.values(exact).some((e) => e.isSocketBound)) return true;
-    for (const [rName, slotMap] of Object.entries(pack.runes)) {
-      if (rName.toLowerCase() === lower) {
-        return Object.values(slotMap).some((e) => e.isSocketBound);
-      }
-    }
-  } catch {
-    // Fall back to static list if data pack is unavailable
   }
   return false;
 }
@@ -354,41 +661,65 @@ export interface GapSolverResult {
   all_capped: boolean;
 }
 
-/**
- * Greedy Rune & Soul Core socket Tetris solver: caps Elemental/Chaos resistances and attribute deficits
- * with the minimum number of PoE2 armour sockets.
- */
-export function solveResistAndAttrGaps(input: GapSolverInput): GapSolverResult {
-  const targetEle = input.targetEle ?? 75;
-  const targetChaos = input.targetChaos ?? 75;
-  const socketsAvailable = Math.max(0, input.availableSockets ?? 8);
+const GAP_SOLVER_RUNES = [
+  { key: "cita", rune: "Soul Core of Citaqualotl (+6% all ele)", reason: "Closes more total elemental deficit in 1 socket", fire: 6, cold: 6, lightning: 6, chaos: 0, str: 0, dex: 0, int: 0 },
+  { key: "desert", rune: "Desert Rune (+14% Fire Res)", reason: "Caps Fire Resistance", fire: 14, cold: 0, lightning: 0, chaos: 0, str: 0, dex: 0, int: 0 },
+  { key: "glacial", rune: "Glacial Rune (+14% Cold Res)", reason: "Caps Cold Resistance", fire: 0, cold: 14, lightning: 0, chaos: 0, str: 0, dex: 0, int: 0 },
+  { key: "storm", rune: "Storm Rune (+14% Lightning Res)", reason: "Caps Lightning Resistance", fire: 0, cold: 0, lightning: 14, chaos: 0, str: 0, dex: 0, int: 0 },
+  { key: "tacati", rune: "Soul Core of Tacati (+13% Chaos Res)", reason: "Closes Chaos Resistance gap", fire: 0, cold: 0, lightning: 0, chaos: 13, str: 0, dex: 0, int: 0 },
+  { key: "robust", rune: "Robust Rune (+15 Str)", reason: "Fixes Strength requirement", fire: 0, cold: 0, lightning: 0, chaos: 0, str: 15, dex: 0, int: 0 },
+  { key: "adept", rune: "Adept Rune (+15 Dex)", reason: "Fixes Dexterity requirement", fire: 0, cold: 0, lightning: 0, chaos: 0, str: 0, dex: 15, int: 0 },
+  { key: "resolve", rune: "Resolve Rune (+15 Int)", reason: "Fixes Intelligence requirement", fire: 0, cold: 0, lightning: 0, chaos: 0, str: 0, dex: 0, int: 15 },
+] as const;
 
-  const rem = {
-    fire: Math.max(0, targetEle - input.fireRes),
-    cold: Math.max(0, targetEle - input.coldRes),
-    lightning: Math.max(0, targetEle - input.lightningRes),
-    chaos: Math.max(0, targetChaos - input.chaosRes),
-    str: Math.max(0, input.strDeficit ?? 0),
-    dex: Math.max(0, input.dexDeficit ?? 0),
-    int: Math.max(0, input.intDeficit ?? 0),
-  };
-  const initial_deficits = { ...rem };
-  const counts = new Map<string, { count: number; reason: string }>();
+type GapRuneKey = (typeof GAP_SOLVER_RUNES)[number]["key"];
+type GapDeficits = GapSolverResult["initial_deficits"];
+
+const MIP_OPTIONS = { timeout: 25, maxIterations: 4096 } as const;
+const ELE_GAP_VARS = {
+  desert: { sockets: 1, fire: 14, citaCost: 0 },
+  glacial: { sockets: 1, cold: 14, citaCost: 0 },
+  storm: { sockets: 1, lightning: 14, citaCost: 0 },
+  cita: { sockets: 1, fire: 6, cold: 6, lightning: 6, citaCost: 1 },
+  rem_fire: { fire: 1, loss: 1 },
+  rem_cold: { cold: 1, loss: 1 },
+  rem_lightning: { lightning: 1, loss: 1 },
+} as const;
+const ELE_INT_VARS = new Set<string>(["desert", "glacial", "storm", "cita"]);
+
+const FULL_GAP_VARS: Record<GapRuneKey, Record<string, number>> = {
+  cita: { sockets: 1, citaCost: 1, fire: 6, cold: 6, lightning: 6 },
+  desert: { sockets: 1, citaCost: 0, fire: 14 },
+  glacial: { sockets: 1, citaCost: 0, cold: 14 },
+  storm: { sockets: 1, citaCost: 0, lightning: 14 },
+  tacati: { sockets: 1, citaCost: 0, chaos: 13 },
+  robust: { sockets: 1, citaCost: 0, str: 15 },
+  adept: { sockets: 1, citaCost: 0, dex: 15 },
+  resolve: { sockets: 1, citaCost: 0, int: 15 },
+};
+
+function extractGapRuneCounts(vars: ReadonlyArray<[string, number]>): Map<GapRuneKey, number> {
+  const counts = new Map<GapRuneKey, number>();
+  for (const [key, rawVal] of vars) {
+    if (!(key in FULL_GAP_VARS)) continue;
+    const count = Math.round(rawVal);
+    if (count > 0) counts.set(key as GapRuneKey, count);
+  }
+  return counts;
+}
+
+function solveGapDeficitsGreedy(initial: GapDeficits, socketsAvailable: number): Map<GapRuneKey, number> {
+  const rem = { ...initial };
+  const counts = new Map<GapRuneKey, number>();
+  const add = (key: GapRuneKey) => counts.set(key, (counts.get(key) ?? 0) + 1);
   let used = 0;
-
-  const add = (rune: string, reason: string) => {
-    used++;
-    const cur = counts.get(rune) ?? { count: 0, reason };
-    cur.count++;
-    counts.set(rune, cur);
-  };
 
   while (used < socketsAvailable) {
     const allEleGain = Math.min(rem.fire, 6) + Math.min(rem.cold, 6) + Math.min(rem.lightning, 6);
     const singleEleOptions = [
-      { key: "fire" as const, gain: Math.min(rem.fire, 14), rune: "Desert Rune (+14% Fire Res)", reason: "Caps Fire Resistance" },
-      { key: "cold" as const, gain: Math.min(rem.cold, 14), rune: "Glacial Rune (+14% Cold Res)", reason: "Caps Cold Resistance" },
-      { key: "lightning" as const, gain: Math.min(rem.lightning, 14), rune: "Storm Rune (+14% Lightning Res)", reason: "Caps Lightning Resistance" },
+      { key: "fire" as const, runeKey: "desert" as const, gain: Math.min(rem.fire, 14) },
+      { key: "cold" as const, runeKey: "glacial" as const, gain: Math.min(rem.cold, 14) },
+      { key: "lightning" as const, runeKey: "storm" as const, gain: Math.min(rem.lightning, 14) },
     ].sort((a, b) => b.gain - a.gain);
     const bestSingle = singleEleOptions[0]!;
 
@@ -397,28 +728,191 @@ export function solveResistAndAttrGaps(input: GapSolverInput): GapSolverResult {
         rem.fire = Math.max(0, rem.fire - 6);
         rem.cold = Math.max(0, rem.cold - 6);
         rem.lightning = Math.max(0, rem.lightning - 6);
-        add("Soul Core of Citaqualotl (+6% all ele)", "Closes more total elemental deficit in 1 socket");
+        add("cita");
       } else {
         rem[bestSingle.key] = Math.max(0, rem[bestSingle.key] - 14);
-        add(bestSingle.rune, bestSingle.reason);
+        add(bestSingle.runeKey);
       }
+      used++;
       continue;
     }
-    if (rem.chaos > 0) { rem.chaos = Math.max(0, rem.chaos - 13); add("Soul Core of Tacati (+13% Chaos Res)", "Closes Chaos Resistance gap"); continue; }
-    if (rem.str > 0) { rem.str = Math.max(0, rem.str - 15); add("Robust Rune (+15 Str)", "Fixes Strength requirement"); continue; }
-    if (rem.dex > 0) { rem.dex = Math.max(0, rem.dex - 15); add("Adept Rune (+15 Dex)", "Fixes Dexterity requirement"); continue; }
-    if (rem.int > 0) { rem.int = Math.max(0, rem.int - 15); add("Resolve Rune (+15 Int)", "Fixes Intelligence requirement"); continue; }
+    if (rem.chaos > 0) { rem.chaos = Math.max(0, rem.chaos - 13); add("tacati"); used++; continue; }
+    if (rem.str > 0) { rem.str = Math.max(0, rem.str - 15); add("robust"); used++; continue; }
+    if (rem.dex > 0) { rem.dex = Math.max(0, rem.dex - 15); add("adept"); used++; continue; }
+    if (rem.int > 0) { rem.int = Math.max(0, rem.int - 15); add("resolve"); used++; continue; }
     break;
   }
+  return counts;
+}
 
-  const all_capped = Object.values(rem).every((v) => v === 0);
+function solveGapDeficitsMip(initial: GapDeficits, socketsAvailable: number): Map<GapRuneKey, number> | null {
+  // Phase 1: exact minimum sockets to cap all elemental, chaos, and attribute deficits.
+  const capModel: Model<GapRuneKey, string> = {
+    direction: "minimize",
+    objective: "sockets",
+    constraints: {
+      ...(initial.fire > 0 ? { fire: { min: initial.fire } } : {}),
+      ...(initial.cold > 0 ? { cold: { min: initial.cold } } : {}),
+      ...(initial.lightning > 0 ? { lightning: { min: initial.lightning } } : {}),
+      ...(initial.chaos > 0 ? { chaos: { min: initial.chaos } } : {}),
+      ...(initial.str > 0 ? { str: { min: initial.str } } : {}),
+      ...(initial.dex > 0 ? { dex: { min: initial.dex } } : {}),
+      ...(initial.int > 0 ? { int: { min: initial.int } } : {}),
+      sockets: { max: socketsAvailable },
+    },
+    variables: FULL_GAP_VARS,
+    integers: true,
+  };
+  const capSol = solveMip(capModel, MIP_OPTIONS);
+  if (capSol.status === "optimal") {
+    const optSockets = Math.round(capSol.result);
+    // Deterministic tie-break: at the exact minimum socket count, prefer single-ele runes over Citaqualotl.
+    const tieSol = solveMip(
+      {
+        ...capModel,
+        objective: "citaCost",
+        constraints: { ...capModel.constraints, sockets: { equal: optSockets } },
+      },
+      MIP_OPTIONS,
+    );
+    return extractGapRuneCounts(tieSol.status === "optimal" ? tieSol.variables : capSol.variables);
+  }
+  if (capSol.status !== "infeasible") {
+    return null;
+  }
+
+  // Phase 2 (insufficient sockets to cap everything): minimize remaining elemental deficit first,
+  // then minimize sockets spent on elemental (leaving maximum budget for chaos/str/dex/int),
+  // then minimize expensive Soul Core of Citaqualotl count.
+  const counts = new Map<GapRuneKey, number>();
+  let remainingSockets = socketsAvailable;
+  if (remainingSockets > 0 && (initial.fire > 0 || initial.cold > 0 || initial.lightning > 0)) {
+    const eleBaseConstraints = {
+      fire: { min: initial.fire },
+      cold: { min: initial.cold },
+      lightning: { min: initial.lightning },
+      sockets: { max: remainingSockets },
+    };
+    const eleLossSol = solveMip(
+      {
+        direction: "minimize",
+        objective: "loss",
+        constraints: eleBaseConstraints,
+        variables: ELE_GAP_VARS,
+        integers: ELE_INT_VARS,
+      },
+      MIP_OPTIONS,
+    );
+    if (eleLossSol.status !== "optimal") return null;
+
+    const minLoss = Math.max(0, eleLossSol.result);
+    const eleSockSol = solveMip(
+      {
+        direction: "minimize",
+        objective: "sockets",
+        constraints: { ...eleBaseConstraints, loss: { max: minLoss + 1e-6 } },
+        variables: ELE_GAP_VARS,
+        integers: ELE_INT_VARS,
+      },
+      MIP_OPTIONS,
+    );
+    let chosenVars = eleSockSol.status === "optimal" ? eleSockSol.variables : eleLossSol.variables;
+    if (eleSockSol.status === "optimal") {
+      const minEleSockets = Math.round(eleSockSol.result);
+      const eleTieSol = solveMip(
+        {
+          direction: "minimize",
+          objective: "citaCost",
+          constraints: { ...eleBaseConstraints, loss: { max: minLoss + 1e-6 }, sockets: { equal: minEleSockets } },
+          variables: ELE_GAP_VARS,
+          integers: ELE_INT_VARS,
+        },
+        MIP_OPTIONS,
+      );
+      if (eleTieSol.status === "optimal") chosenVars = eleTieSol.variables;
+    }
+
+    for (const [k, v] of extractGapRuneCounts(chosenVars)) {
+      counts.set(k, v);
+      remainingSockets -= v;
+    }
+  }
+
+  // Allocate leftover sockets to decoupled single-stat deficits in PoE2 priority order.
+  const tail: ReadonlyArray<{ key: GapRuneKey; deficit: number; gain: number }> = [
+    { key: "tacati", deficit: initial.chaos, gain: 13 },
+    { key: "robust", deficit: initial.str, gain: 15 },
+    { key: "adept", deficit: initial.dex, gain: 15 },
+    { key: "resolve", deficit: initial.int, gain: 15 },
+  ];
+  for (const t of tail) {
+    if (remainingSockets <= 0) break;
+    if (t.deficit <= 0) continue;
+    const take = Math.min(remainingSockets, Math.ceil(t.deficit / t.gain));
+    if (take > 0) {
+      counts.set(t.key, take);
+      remainingSockets -= take;
+    }
+  }
+  return counts;
+}
+
+/**
+ * Exact integer MIP Rune & Soul Core socket solver (via `yalps`): caps Elemental/Chaos resistances
+ * and attribute deficits using the minimum number of PoE2 armour sockets, breaking ties in favor of
+ * single-element runes over Soul Core of Citaqualotl. When `availableSockets` cannot cap everything,
+ * minimizes total remaining elemental deficit (then sockets used) before spending remaining sockets on
+ * chaos and attribute deficits. Falls back to bounded greedy if the solver ever returns non-optimal.
+ */
+export function solveResistAndAttrGaps(input: GapSolverInput): GapSolverResult {
+  const targetEle = input.targetEle ?? 75;
+  const targetChaos = input.targetChaos ?? 75;
+  const socketsAvailable = Math.max(0, Math.floor(input.availableSockets ?? 8));
+
+  const initial_deficits: GapDeficits = {
+    fire: Math.max(0, targetEle - input.fireRes),
+    cold: Math.max(0, targetEle - input.coldRes),
+    lightning: Math.max(0, targetEle - input.lightningRes),
+    chaos: Math.max(0, targetChaos - input.chaosRes),
+    str: Math.max(0, input.strDeficit ?? 0),
+    dex: Math.max(0, input.dexDeficit ?? 0),
+    int: Math.max(0, input.intDeficit ?? 0),
+  };
+
+  const hasDeficit = Object.values(initial_deficits).some((v) => v > 0);
+  const counts =
+    socketsAvailable === 0 || !hasDeficit
+      ? new Map<GapRuneKey, number>()
+      : (solveGapDeficitsMip(initial_deficits, socketsAvailable) ??
+        solveGapDeficitsGreedy(initial_deficits, socketsAvailable));
+
+  const rem: GapDeficits = { ...initial_deficits };
+  const recommended_sockets: GapSolverResult["recommended_sockets"] = [];
+  let used = 0;
+  for (const def of GAP_SOLVER_RUNES) {
+    const count = counts.get(def.key) ?? 0;
+    if (count <= 0) continue;
+    used += count;
+    rem.fire = Math.max(0, rem.fire - def.fire * count);
+    rem.cold = Math.max(0, rem.cold - def.cold * count);
+    rem.lightning = Math.max(0, rem.lightning - def.lightning * count);
+    rem.chaos = Math.max(0, rem.chaos - def.chaos * count);
+    rem.str = Math.max(0, rem.str - def.str * count);
+    rem.dex = Math.max(0, rem.dex - def.dex * count);
+    rem.int = Math.max(0, rem.int - def.int * count);
+    recommended_sockets.push({ rune: def.rune, count, reason: def.reason });
+  }
+  for (const k of Object.keys(rem) as Array<keyof GapDeficits>) {
+    if (rem[k] < 1e-9) rem[k] = 0;
+  }
+
   return {
     initial_deficits,
-    recommended_sockets: [...counts.entries()].map(([rune, v]) => ({ rune, count: v.count, reason: v.reason })),
+    recommended_sockets,
     sockets_used: used,
     sockets_available: socketsAvailable,
     remaining_deficits: rem,
-    all_capped,
+    all_capped: Object.values(rem).every((v) => v === 0),
   };
 }
 
@@ -473,6 +967,7 @@ export interface CompareRunesResult {
   league: string;
   estimationMethod: "pob_engine" | "pob_engine_required";
   setup_hint?: string;
+  bonded_active?: boolean;
   price_source: "poe2scout" | "override" | "none";
   ex_per_div: number;
   model_assumptions: {
@@ -584,9 +1079,11 @@ function inferBuildContextForRunes(build: ParsedPobBuild | null, preferredKeys: 
     wpn1 ??
     (altSuffix ? build.items.find((i) => !i.isSwap && i.slot.toLowerCase() === `weapon 1${altSuffix.toLowerCase()}`) : undefined) ??
     build.items.find((i) => !i.isSwap && /^weapon 1/i.test(i.slot));
+  const bondedActive = build ? isBondedActiveForBuild(build) : true;
   const wpnMods = [...(wpn?.implicits ?? []), ...(wpn?.explicits ?? [])];
   let localPhysPct = 0;
   for (const m of wpnMods) {
+    if (!bondedActive && isBondedModLine(m)) continue;
     const pm = m.match(/^(\d+(?:\.\d+)?)% increased Physical Damage$/i);
     if (pm) localPhysPct += Number(pm[1]);
   }
@@ -595,6 +1092,7 @@ function inferBuildContextForRunes(build: ParsedPobBuild | null, preferredKeys: 
     .flatMap((i) => [...(i.implicits ?? []), ...(i.explicits ?? []), ...(i.runes ?? [])]);
   let extraElePct = 0;
   for (const m of allMods) {
+    if (!bondedActive && isBondedModLine(m)) continue;
     const em = m.match(/Gain (\d+(?:\.\d+)?)% of .*Damage as Extra (?:Fire|Cold|Lightning|Elemental|Chaos)/i);
     if (em) extraElePct += Number(em[1]);
   }
@@ -733,6 +1231,7 @@ export async function compareRunes(
   const pack = loadRunesPack10(params.dataPath);
   const xml = params.code_or_xml ? decodePobCodeToXml(params.code_or_xml) : null;
   const build = xml ? parsePobBuild(xml) : null;
+  const bondedActive = build ? isBondedActiveForBuild(build) : undefined;
   const { slotKeys, label, isWeapon } = normalizeRuneSlotQuery(params.slot ?? params.subslot);
   const ctx = inferBuildContextForRunes(build, slotKeys);
 
@@ -883,11 +1382,16 @@ export async function compareRunes(
     const lowerName = runeName.toLowerCase();
 
     const limit = entry.limit ?? POE2_SOCKETABLE_LIMITS_LOWER.get(lowerName) ?? null;
-    const isSocketBound = Boolean(entry.isSocketBound);
+    const isSocketBound = Boolean(entry.isSocketBound) || isSocketBoundRune(runeName, params.dataPath);
     const existingCount = alreadyCounts.get(lowerName) ?? 0;
     const groupRecord = entry.limitId ? alreadyLimitIdCounts.get(entry.limitId) : undefined;
     const effectiveCount = groupRecord ? Math.max(existingCount, groupRecord.count) : existingCount;
     const blockedByLimit = limit !== null && effectiveCount >= limit;
+    const rawStats = entry.stats;
+    const effectiveStats =
+      bondedActive === false ? rawStats.filter((s) => !isBondedModLine(s)) : rawStats;
+    const bondedOnly =
+      bondedActive === false && rawStats.length > 0 && effectiveStats.length === 0;
 
     let dpsPct: number | null = null;
     let ehpPct: number | null = null;
@@ -896,6 +1400,10 @@ export async function compareRunes(
     let spiritDelta: number | undefined;
     let resistsDelta: RuneComparisonCandidate["resists_delta"] | undefined;
     const notes: string[] = [];
+
+    if (bondedOnly) {
+      notes.push("Excluded Bonded: bonus (requires Shaman ascendancy / Wisdom of the Maji).");
+    }
 
     if (blockedByLimit) {
       const otherGroupNames = groupRecord?.names.filter((n) => n.toLowerCase() !== lowerName) ?? [];
@@ -915,20 +1423,26 @@ export async function compareRunes(
     const pobError = engineRuneErrors.get(runeName);
     if (pobStats && engineRef) {
       estimationMethod = "pob_engine";
-      dpsPct = Math.round((engineRef.dps > 0 ? pctChange(pobStats.dps, engineRef.dps) : 0) * 10) / 10;
-      ehpPct = Math.round((engineRef.ehp > 0 ? pctChange(pobStats.ehp, engineRef.ehp) : 0) * 10) / 10;
-      combinedScore = Math.round((dpsPct + ehpPct * 0.7) * 10) / 10;
-      const dSpirit = Math.round(pobStats.spirit - engineRef.spirit);
-      if (dSpirit !== 0) {
-        spiritDelta = dSpirit;
-        notes.push(`PoB Spirit delta: ${dSpirit > 0 ? "+" : ""}${dSpirit}.`);
-      }
-      const dFire = Math.round(pobStats.fire - engineRef.fire);
-      const dCold = Math.round(pobStats.cold - engineRef.cold);
-      const dLight = Math.round(pobStats.lightning - engineRef.lightning);
-      const dChaos = Math.round(pobStats.chaos - engineRef.chaos);
-      if (dFire !== 0 || dCold !== 0 || dLight !== 0 || dChaos !== 0) {
-        resistsDelta = { fire: dFire, cold: dCold, lightning: dLight, chaos: dChaos };
+      if (bondedOnly) {
+        dpsPct = 0;
+        ehpPct = 0;
+        combinedScore = 0;
+      } else {
+        dpsPct = Math.round((engineRef.dps > 0 ? pctChange(pobStats.dps, engineRef.dps) : 0) * 10) / 10;
+        ehpPct = Math.round((engineRef.ehp > 0 ? pctChange(pobStats.ehp, engineRef.ehp) : 0) * 10) / 10;
+        combinedScore = Math.round((dpsPct + ehpPct * 0.7) * 10) / 10;
+        const dSpirit = Math.round(pobStats.spirit - engineRef.spirit);
+        if (dSpirit !== 0) {
+          spiritDelta = dSpirit;
+          notes.push(`PoB Spirit delta: ${dSpirit > 0 ? "+" : ""}${dSpirit}.`);
+        }
+        const dFire = Math.round(pobStats.fire - engineRef.fire);
+        const dCold = Math.round(pobStats.cold - engineRef.cold);
+        const dLight = Math.round(pobStats.lightning - engineRef.lightning);
+        const dChaos = Math.round(pobStats.chaos - engineRef.chaos);
+        if (dFire !== 0 || dCold !== 0 || dLight !== 0 || dChaos !== 0) {
+          resistsDelta = { fire: dFire, cold: dCold, lightning: dLight, chaos: dChaos };
+        }
       }
     } else if (pobError) {
       notes.push(pobError.error);
@@ -948,7 +1462,7 @@ export async function compareRunes(
       name: runeName,
       type: entry.type,
       slot_matched: slotMatched,
-      stats: entry.stats,
+      stats: effectiveStats,
       local_mod: entry.localMod,
       limit,
       limit_id: entry.limitId ?? null,
@@ -1008,16 +1522,15 @@ export async function compareRunes(
   const rawItemLocked =
     engineItemLocked ||
     Boolean(equippedItem && /\b(?:corrupted|sanctified|mirrored)\b/i.test(equippedItem.raw));
-  const equippedBoundRunes = (equippedItem?.runes ?? [])
-    .map((rawR) => normalizeSocketedRuneName(rawR))
-    .filter((clean) => Boolean(clean) && isSocketBoundRune(clean, params.dataPath));
+  const boundInfo = equippedItem ? detectSocketBoundRunesOnItem(equippedItem, params.dataPath) : null;
+  const equippedBoundRunes = boundInfo?.locked_runes ?? [];
   const equippedHasBoundRune = engineHasBoundRune || equippedBoundRunes.length > 0;
   if (
     equippedBoundRunes.length > 0 &&
     !warnings.some((w) => /socket-bound/i.test(w))
   ) {
     warnings.push(
-      `Socket-bound rune(s) permanently locked in ${pobSlot} (${equippedBoundRunes.join(", ")}): socket-bound runes can NEVER be replaced or overwritten once socketed.`,
+      `Socket-bound rune(s) permanently locked in ${pobSlot} (${equippedBoundRunes.join(", ")}): socket-bound runes can NEVER be replaced or overwritten once socketed (${boundInfo!.replaceable_sockets} replaceable socket(s) remaining).`,
     );
   }
 
@@ -1127,6 +1640,7 @@ export async function compareRunes(
     league,
     estimationMethod: overallMethod,
     ...(overallMethod === "pob_engine_required" ? { setup_hint: setupHint } : {}),
+    ...(bondedActive !== undefined ? { bonded_active: bondedActive } : {}),
     price_source: priceSource,
     ex_per_div: exPerDiv,
     model_assumptions: {

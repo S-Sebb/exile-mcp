@@ -851,20 +851,79 @@ describe("trade/search live Trade2 search execution", () => {
       );
     };
 
-    const first = await searchTrade2(
+    // Real catalogued Allocates <Notable> resolves offline from data/trade2-stats-1.0.json.gz with 0 /data/stats fetches.
+    const offlineAlloc = await searchTrade2(
       { base_type: "Distorted Amulet", stats: ["Allocates Sundering"] },
       { fetchImpl: mockFetch, bypassCache: true },
+    );
+    expect(statsFetches).toBe(0);
+    expect(offlineAlloc.unresolved_stats).toEqual([]);
+    expect(offlineAlloc.resolved_stats[0]?.id).toBe("enchant.stat_2954116742|2511");
+
+    // Uncatalogued notable exercises live /api/trade2/data/stats fetch and caching (statsFetches === 1).
+    let dynamicStatsFetches = 0;
+    const dynamicSentQueries: Array<{ query: { stats: Array<{ filters: Array<{ id: string }> }> } }> = [];
+    const dynamicMockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/trade2/data/stats")) {
+        dynamicStatsFetches++;
+        return new Response(
+          JSON.stringify({
+            result: [
+              {
+                id: "enchant",
+                entries: [
+                  {
+                    id: "enchant.stat_2954116742",
+                    text: "Allocates #",
+                    option: { options: [{ id: 999991, text: "Astral Testward" }] },
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/trade2/search/")) {
+        dynamicSentQueries.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ id: "DIST2", total: 1, result: ["enc2"] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          result: [
+            {
+              id: "enc2",
+              listing: { price: { amount: 2, currency: "divine" }, account: { name: "Seller#2" } },
+              item: {
+                name: "Star Collar",
+                baseType: "Distorted Amulet",
+                ilvl: 82,
+                enchantMods: ["Allocates Astral Testward"],
+                explicitMods: [],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const first = await searchTrade2(
+      { base_type: "Distorted Amulet", stats: ["Allocates Astral Testward"] },
+      { fetchImpl: dynamicMockFetch, bypassCache: true },
     );
     const second = await searchTrade2(
-      { base_type: "Distorted Amulet", stats: ["Allocates Sundering"] },
-      { fetchImpl: mockFetch, bypassCache: true },
+      { base_type: "Distorted Amulet", stats: ["Allocates Astral Testward"] },
+      { fetchImpl: dynamicMockFetch, bypassCache: true },
     );
 
-    expect(statsFetches).toBe(1);
+    expect(dynamicStatsFetches).toBe(1);
     expect(first.unresolved_stats).toEqual([]);
-    expect(first.resolved_stats[0]?.id).toBe("enchant.stat_2954116742|2511");
-    expect(sentQueries[0]!.query.stats[0]!.filters[0]!.id).toBe("enchant.stat_2954116742|2511");
-    expect(second.resolved_stats[0]?.id).toBe("enchant.stat_2954116742|2511");
+    expect(first.resolved_stats[0]?.id).toBe("enchant.stat_2954116742|999991");
+    expect(dynamicSentQueries[0]!.query.stats[0]!.filters[0]!.id).toBe("enchant.stat_2954116742|999991");
+    expect(second.resolved_stats[0]?.id).toBe("enchant.stat_2954116742|999991");
+    void sentQueries;
   });
 
   it("dynamically registers all non-Allocates stats from /api/trade2/data/stats (e.g. Heart of the Well Desecrated mods)", async () => {
@@ -885,11 +944,11 @@ describe("trade/search live Trade2 search execution", () => {
                 entries: [
                   {
                     id: "desecrated.stat_999000111",
-                    text: "#% chance for Lightning Damage with Hits to be Lucky",
+                    text: "#% chance for Starlight Damage with Hits to be Lucky",
                   },
                   {
                     id: "desecrated.stat_999000222",
-                    text: "Gain # Rage when Hit by an Enemy",
+                    text: "Gain # Astral Surge when Hit by an Enemy",
                   },
                 ],
               },
@@ -899,7 +958,7 @@ describe("trade/search live Trade2 search execution", () => {
                 entries: [
                   {
                     id: "explicit.stat_999000222",
-                    text: "Gain # Rage when Hit by an Enemy",
+                    text: "Gain # Astral Surge when Hit by an Enemy",
                   },
                 ],
               },
@@ -919,8 +978,8 @@ describe("trade/search live Trade2 search execution", () => {
       {
         unique_name: "Heart of the Well",
         stats: [
-          { text: "#% chance for Lightning Damage with Hits to be Lucky", min: 15, desecrated: true },
-          { text: "Gain # Rage when Hit by an Enemy", min: 2, desecrated: true },
+          { text: "#% chance for Starlight Damage with Hits to be Lucky", min: 15, desecrated: true },
+          { text: "Gain # Astral Surge when Hit by an Enemy", min: 2, desecrated: true },
         ],
       },
       { fetchImpl: mockFetch, bypassCache: true, zeroResultRecovery: false },
@@ -941,7 +1000,7 @@ describe("trade/search live Trade2 search execution", () => {
     const res2 = await searchTrade2(
       {
         unique_name: "Heart of the Well",
-        stats: [{ text: "Gain # Rage when Hit by an Enemy", min: 1 }],
+        stats: [{ text: "Gain # Astral Surge when Hit by an Enemy", min: 1 }],
       },
       { fetchImpl: mockFetch, bypassCache: true, zeroResultRecovery: false },
     );
@@ -3397,5 +3456,251 @@ describe("trade2 search error hardening (#146, #147, #148, #149, #154)", () => {
       { fetchImpl: mockFetch, bypassCache: true, noCache: true, sleepImpl: async () => {} },
     );
     expect(flat.items.map((item) => item.baseType)).toEqual(["Steel Plate Gauntlets"]);
+  });
+
+  it("filters granted skills and gems out of socketedRunes/runeMods while keeping real augments (Bug #3)", async () => {
+    // (a) 0-socket Empyrean Needle Khanda with minimal granted skill "Blood Pool"
+    const khandaMinimal = normalizeTrade2Item({
+      id: "khanda0",
+      listing: { price: { amount: 25, currency: "divine" } },
+      item: {
+        name: "Empyrean Needle",
+        baseType: "Khanda",
+        sockets: [],
+        fracturedMods: ["Trigger Blood Pool when your Sand Disks expire"],
+        socketedItems: [
+          {
+            typeLine: "Blood Pool",
+            baseType: "",
+            explicitMods: ["Creates a pool of blood dealing chaos damage"],
+          },
+        ],
+      },
+    })!;
+    expect(khandaMinimal.sockets).toBe(0);
+    expect(khandaMinimal.socketedRunes).toBeUndefined();
+    expect(khandaMinimal.runeMods).toBeUndefined();
+    expect(khandaMinimal.grantedSkills).toEqual(["Blood Pool"]);
+
+    // (b) 2-socket weapon mixing granted skills/gems with real Runes, Soul Cores, Idols, Talismans, and named socket-bound augments
+    const mixed = normalizeTrade2Item({
+      id: "mixed2",
+      listing: { price: { amount: 12, currency: "divine" } },
+      item: {
+        name: "Mixed Augment Blade",
+        baseType: "Khanda",
+        sockets: [{ group: 0 }, { group: 0 }],
+        socketedItems: [
+          {
+            name: "Blood Pool",
+            typeLine: "Blood Pool",
+            frameType: 4,
+            properties: [{ name: "Level", values: [["18", 0]] }, { name: "Cast Time", values: [["0.50 sec", 0]] }],
+            explicitMods: ["Should not leak into runeMods"],
+          },
+          {
+            typeLine: "Blood Pool",
+            support: false,
+            colour: "S",
+            gemEffects: [{ id: "blood_pool" }],
+          },
+          {
+            typeLine: "Pierce II",
+            support: true,
+            explicitMods: ["Pierces 2 additional targets"],
+          },
+          {
+            typeLine: "Rune Blast",
+            secDescrText: "Unleashes runic energy in an area.",
+            explicitMods: ["Deals spell damage"],
+          },
+          {
+            typeLine: "Idol of Wrath",
+            frameType: 4,
+            properties: [{ name: "Mana Cost", values: [["25", 0]] }],
+          },
+          {
+            typeLine: "Perfect Iron Rune",
+            frameType: 5,
+            secDescrText: "Place into an empty Rune Socket in a Weapon.",
+            explicitMods: ["20% increased Physical Damage"],
+          },
+          {
+            typeLine: "Soul Core of Jiquani",
+            explicitMods: ["+10% to Chaos Resistance"],
+          },
+          {
+            typeLine: "Bat Idol",
+            explicitMods: ["+20% to Fire Resistance"],
+          },
+          {
+            typeLine: "Fox Talisman",
+            explicitMods: ["+15 to Dexterity"],
+          },
+          {
+            typeLine: "Aldur's Legacy",
+            explicitMods: ["+1 to Level of all Skill Gems"],
+          },
+        ],
+      },
+    })!;
+    expect(mixed.socketedRunes).toEqual([
+      "Perfect Iron Rune",
+      "Soul Core of Jiquani",
+      "Bat Idol",
+      "Fox Talisman",
+      "Aldur's Legacy",
+    ]);
+    expect(mixed.runeMods).toEqual([
+      "20% increased Physical Damage",
+      "+10% to Chaos Resistance",
+      "+20% to Fire Resistance",
+      "+15 to Dexterity",
+      "+1 to Level of all Skill Gems",
+    ]);
+    expect(mixed.grantedSkills).toEqual(["Blood Pool", "Pierce II", "Rune Blast", "Idol of Wrath"]);
+
+    // (c) 0-socket item with a known augment name still preserves the augment
+    const zeroSocketIdol = normalizeTrade2Item({
+      id: "zeroIdol",
+      listing: { price: { amount: 1, currency: "divine" } },
+      item: {
+        baseType: "Khanda",
+        sockets: [],
+        socketedItems: [
+          { typeLine: "Soul Core of Jiquani", explicitMods: ["+10% to Chaos Resistance"] },
+          { typeLine: "Astrid's Creativity", explicitMods: ["Can have 1 additional Crafted Modifier"] },
+        ],
+      },
+    })!;
+    expect(zeroSocketIdol.socketedRunes).toEqual(["Soul Core of Jiquani", "Astrid's Creativity"]);
+    expect(zeroSocketIdol.grantedSkills).toBeUndefined();
+
+    // (d) searchTrade2 returns clean socketedRunes/grantedSkills and omits grantedSkills when absent
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/trade2/search/")) {
+        return new Response(JSON.stringify({ id: "KHANDA1", total: 2, result: ["k1", "k2"] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          result: [
+            {
+              id: "k1",
+              listing: { price: { amount: 25, currency: "divine" }, account: { name: "Seller#1" } },
+              item: {
+                name: "Empyrean Needle",
+                baseType: "Khanda",
+                sockets: [],
+                fracturedMods: ["Trigger Blood Pool when your Sand Disks expire"],
+                socketedItems: [{ typeLine: "Blood Pool" }],
+              },
+            },
+            {
+              id: "k2",
+              listing: { price: { amount: 10, currency: "divine" }, account: { name: "Seller#2" } },
+              item: {
+                name: "Clean Khanda",
+                baseType: "Khanda",
+                sockets: [{ group: 0 }],
+                socketedItems: [{ typeLine: "Perfect Iron Rune", explicitMods: ["20% increased Physical Damage"] }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const res = await searchTrade2(
+      { base_type: "Khanda", limit: 2 },
+      { fetchImpl: mockFetch, bypassCache: true, noCache: true, sleepImpl: async () => {} },
+    );
+    expect(res.items[0]!.socketedRunes).toBeUndefined();
+    expect(res.items[0]!.grantedSkills).toEqual(["Blood Pool"]);
+    expect(res.items[1]!.socketedRunes).toEqual(["Perfect Iron Rune"]);
+    expect(res.items[1]!.runeMods).toEqual(["20% increased Physical Damage"]);
+    expect("grantedSkills" in res.items[1]!).toBe(false);
+  });
+
+  it("sends multi-domain count(min: 1) OR-groups offline without hitting /data/stats and softens bounds consistently", async () => {
+    const sentBodies: Array<{ query: { stats: Array<{ type: string; value?: { min?: number }; filters: Array<{ id: string; value?: { min?: number } }> }> } }> = [];
+    const calledUrls: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calledUrls.push(url);
+      if (url.includes("/api/trade2/search/")) {
+        sentBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(JSON.stringify({ id: "MD1", total: 0, result: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ result: [] }), { status: 200 });
+    };
+
+    // 1. Flag mod auto-expands across explicit + fractured with zero /data/stats fetch
+    await searchTrade2(
+      { category: "weapon.onesword", stats: ["Your Sand Disks are Vampiric"] },
+      { fetchImpl: mockFetch, noCache: true, bypassCache: true, zeroResultRecovery: false },
+    );
+    expect(calledUrls.some((u) => u.includes("/data/stats"))).toBe(false);
+    expect(sentBodies[0]?.query.stats).toEqual([
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_2092597503" },
+          { id: "fractured.stat_2092597503" },
+        ],
+      },
+    ]);
+
+    // 2. Numeric mod with any_mod_source: true expands across explicit/fractured/crafted/desecrated
+    await searchTrade2(
+      {
+        category: "armour.boots",
+        any_mod_source: true,
+        stats: [{ text: "#% increased Skill Effect Duration", min: 30 }],
+      },
+      { fetchImpl: mockFetch, noCache: true, bypassCache: true, zeroResultRecovery: false },
+    );
+    expect(calledUrls.some((u) => u.includes("/data/stats"))).toBe(false);
+    expect(sentBodies[1]?.query.stats).toEqual([
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_3377888098", value: { min: 30 } },
+          { id: "fractured.stat_3377888098", value: { min: 30 } },
+          { id: "crafted.stat_3377888098", value: { min: 30 } },
+          { id: "desecrated.stat_3377888098", value: { min: 30 } },
+        ],
+      },
+    ]);
+
+    // Soft relaxation keeps all 4 domains aligned at floor(30 * 0.8) = 24
+    const softened = relaxTrade2QueryStatRangesSoft(sentBodies[1] as unknown as Record<string, unknown>) as {
+      query: { stats: Array<{ type: string; value?: { min?: number }; filters: Array<{ id: string; value?: { min?: number } }> }> };
+    };
+    expect(softened.query.stats).toEqual([
+      {
+        type: "count",
+        value: { min: 1 },
+        filters: [
+          { id: "explicit.stat_3377888098", value: { min: 24 } },
+          { id: "fractured.stat_3377888098", value: { min: 24 } },
+          { id: "crafted.stat_3377888098", value: { min: 24 } },
+          { id: "desecrated.stat_3377888098", value: { min: 24 } },
+        ],
+      },
+    ]);
+
+    // 3. Explicit domain prefix stays pinned in live POST body
+    await searchTrade2(
+      { any_mod_source: true, stats: ["fractured.stat_2092597503"] },
+      { fetchImpl: mockFetch, noCache: true, bypassCache: true, zeroResultRecovery: false },
+    );
+    expect(sentBodies[2]?.query.stats).toEqual([
+      { type: "and", filters: [{ id: "fractured.stat_2092597503" }] },
+    ]);
   });
 });

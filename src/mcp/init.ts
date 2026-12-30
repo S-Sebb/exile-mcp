@@ -1,7 +1,8 @@
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { writeFileAtomicSync } from "../fs/atomicWrite.js";
+import { getRepoRoot } from "../paths.js";
 
 export type InitTarget =
   | "claude"
@@ -108,25 +109,6 @@ alwaysApply: true
 
 ${POE2_RULES_MD}`;
 
-function findPackageRoot(): string {
-  let cur = dirname(fileURLToPath(import.meta.url));
-  for (let i = 0; i < 6; i++) {
-    const pkgPath = join(cur, "package.json");
-    if (existsSync(pkgPath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: string };
-        if (parsed.name === "exile-mcp") return cur;
-      } catch {
-        // continue walking up
-      }
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  throw new Error("Could not locate exile-mcp package root.");
-}
-
 function writeIdempotent(
   filePath: string,
   content: string,
@@ -148,20 +130,7 @@ function writeIdempotent(
       }
     }
   }
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    writeFileSync(tmpPath, content, "utf8");
-    renameSync(tmpPath, filePath);
-  } catch (err) {
-    if (existsSync(tmpPath)) {
-      try {
-        rmSync(tmpPath, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-    throw err;
-  }
+  writeFileAtomicSync(filePath, content, { mkdir: false });
   written.push(filePath);
 }
 
@@ -528,7 +497,7 @@ function hermesMcpYaml(spec: string): string {
  */
 export function runInit(opts: InitOptions = {}): InitResult {
   const targetDir = resolve(opts.dir ?? process.cwd());
-  const pkgRoot = findPackageRoot();
+  const pkgRoot = getRepoRoot();
   const spec = npxSpec(pkgRoot, opts.pinVersion);
   const explicitAny = Boolean(
     opts.claude ||
