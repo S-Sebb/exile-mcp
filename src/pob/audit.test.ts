@@ -13,6 +13,7 @@ import {
   GIANTS_BLOOD_NODE_ID,
   hasGiantsBloodKeystone,
   isGiantsBloodOneHandableBase,
+  isRecognizedPoe2Class,
 } from "./audit.js";
 import { escapeQuotedGtInXmlTags, parsePobBuild } from "./parser.js";
 import { analyzeBuildPatchImpact } from "./patchImpact.js";
@@ -1502,5 +1503,14 @@ Grants Skill: Level 18 Blood Pool</Item>`),
       ),
     );
     expect(aliveAudit.bottlenecks.some((b) => /Dead Satiated/i.test(b.issue))).toBe(false);
+  });
+
+  it("rejects unreleased ascendancies Gladiator and Saboteur in isRecognizedPoe2Class", () => {
+    expect(isRecognizedPoe2Class("Duelist", "Master at Arms")).toBe(true);
+    expect(isRecognizedPoe2Class("Duelist", "Knight")).toBe(true);
+    expect(isRecognizedPoe2Class("Duelist", "Gladiator")).toBe(false);
+    expect(isRecognizedPoe2Class("Shadow", "Assassin")).toBe(true);
+    expect(isRecognizedPoe2Class("Shadow", "Infiltrator")).toBe(true);
+    expect(isRecognizedPoe2Class("Shadow", "Saboteur")).toBe(false);
   });
 });

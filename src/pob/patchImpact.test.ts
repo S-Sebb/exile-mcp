@@ -162,15 +162,8 @@ describe("analyzeBuildPatchImpact", () => {
     expect(dupFinding?.severity).toBe("breaking");
   });
 
-  it("flags exact legacy Vision Rune only, never Perfect/Greater/Lesser Vision Rune", () => {
-    const legacy = makeBuild({
-      items: [
-        { slot: "Helmet", name: "Helm", base: "Cap", rarity: "rare", implicits: [], explicits: [], runes: ["Vision Rune"] },
-      ],
-    });
-    expect(analyzeBuildPatchImpact(legacy).findings.some((f) => f.subject === "Vision Rune" && f.severity === "breaking")).toBe(true);
-
-    const tiered = makeBuild({
+  it("does not flag live PoE2 1.0 Vision Rune, tiered Vision Runes, or Tempered Runes as removed", () => {
+    const live = makeBuild({
       items: [
         {
           slot: "Helmet",
@@ -179,11 +172,20 @@ describe("analyzeBuildPatchImpact", () => {
           rarity: "rare",
           implicits: [],
           explicits: [],
-          runes: ["Perfect Vision Rune", "Greater Vision Rune", "Lesser Vision Rune"],
+          runes: ["Vision Rune", "Perfect Vision Rune", "Greater Vision Rune", "Lesser Vision Rune"],
+        },
+        {
+          slot: "Weapon 1",
+          name: "Sword",
+          base: "Longsword",
+          rarity: "rare",
+          implicits: [],
+          explicits: [],
+          runes: ["Lesser Tempered Rune", "Tempered Rune", "Greater Tempered Rune"],
         },
       ],
     });
-    expect(analyzeBuildPatchImpact(tiered).findings.some((f) => /Vision Rune/i.test(f.subject))).toBe(false);
+    expect(analyzeBuildPatchImpact(live).findings.some((f) => /Vision Rune|Tempered Rune/i.test(f.subject))).toBe(false);
   });
 
   it("reports Ascendancy patch impact across Blood Mage, Witch Hunter, Acolyte of Chayula, and Martial Artist", () => {

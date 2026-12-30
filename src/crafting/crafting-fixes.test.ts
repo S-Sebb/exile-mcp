@@ -1451,7 +1451,8 @@ Gain 20% of Damage as Extra Fire Damage
 
   it("includes Body Rune martial subslot, Legacy of Kingsguard Rune removal, new 1.0.0 Runes/Idols, and accurate attribute/all-res labels", () => {
     expect(POE2_REMOVED_RUNES).toContain("Legacy of Kingsguard Rune");
-    expect(POE2_REMOVED_RUNES).toContain("Vision Rune");
+    expect(POE2_REMOVED_RUNES).toContain("Rune of the Ancients");
+    expect(POE2_REMOVED_RUNES).not.toContain("Vision Rune");
 
     const bodyMartial = POE2_RUNES_AND_CORES.find(
       (r) => r.name === "Body Rune" && r.slot === "weapon" && r.weaponSubslot === "martial",

@@ -341,8 +341,8 @@ export const POE2_CLASSES_AND_ASCENDANCIES: Readonly<Record<string, readonly str
   Sorceress: ["Stormweaver", "Chronomancer", "Disciple of Varashta"],
   Witch: ["Blood Mage", "Infernalist", "Lich", "Abyssal Lich"],
   Druid: ["Oracle", "Shaman"],
-  Duelist: ["Knight", "Gladiator", "Master at Arms"],
-  Shadow: ["Assassin", "Infiltrator", "Saboteur"],
+  Duelist: ["Knight", "Master at Arms"],
+  Shadow: ["Assassin", "Infiltrator"],
 };
 
 export function isRecognizedPoe2Class(className: string, ascendancy?: string): boolean {
@@ -1883,17 +1883,6 @@ export function auditPobBuild(build: ParsedPobBuild, opts: AuditPobBuildOptions 
       });
       break;
     }
-  }
-
-  const hasVisionRune = build.items.some((item) =>
-    (item.runes ?? []).some((r) => /^\s*vision rune\s*$/i.test(r)),
-  );
-  if (hasVisionRune) {
-    migration_notes.push({
-      flag: "removed_vision_rune_1_0",
-      severity: "low",
-      reason: "PoE2 1.0.0 migration: Vision Runes can no longer be obtained.",
-    });
   }
 
   const charmItemsCount = build.items.filter((i) => /^Charm\s+\d+$/i.test(i.slot)).length;

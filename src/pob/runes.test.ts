@@ -55,21 +55,18 @@ describe("poe2_rune_compare 1.0 Runes & Soul Cores comparator", () => {
     expect(res.candidates.indexOf(seske!)).toBeLessThan(res.candidates.indexOf(saqawal!));
   });
 
-  it("never suggests or loads removed Tempered Runes (not in the live 1.0 item pool)", async () => {
-    const removed = ["Lesser Tempered Rune", "Tempered Rune", "Greater Tempered Rune"];
-    const pack = loadRunesPack10();
-    for (const name of removed) {
-      expect(pack.runes[name]).toBeUndefined();
+  it("keeps live 1.0 Vision and Tempered Runes out of POE2_REMOVED_RUNES while blocking actually removed runes", async () => {
+    const liveRunes = ["Vision Rune", "Lesser Tempered Rune", "Tempered Rune", "Greater Tempered Rune"];
+    for (const name of liveRunes) {
+      expect(POE2_REMOVED_RUNES).not.toContain(name);
+      expect(isRemovedRune(name)).toBe(false);
+    }
+    for (const name of ["Legacy of Kingsguard Rune", "Rune of the Ancients"]) {
       expect(POE2_REMOVED_RUNES).toContain(name);
       expect(isRemovedRune(name)).toBe(true);
     }
+    const pack = loadRunesPack10();
     expect(pack.runes["Iron Rune"]).toBeDefined();
-
-    for (const slot of ["weapon", "helmet"] as const) {
-      const res = await compareRunes({ slot, execute: false, limit: 500 });
-      expect(res.candidates.some((c) => /tempered/i.test(c.name))).toBe(false);
-      expect(res.candidates.some((c) => c.name === "Iron Rune" || c.name === "Perfect Iron Rune")).toBe(true);
-    }
   });
 
   it("retains utility/zero-score runes and does not score non-matching Totem/Warcry/Curse/Mark +level cores as universal DPS", async () => {
